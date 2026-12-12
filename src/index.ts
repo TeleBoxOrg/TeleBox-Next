@@ -1,7 +1,7 @@
 import "dotenv/config";
 
 import axios from "axios";
-import { startRuntime } from "@utils/runtimeManager";
+import { startRuntime, shutdownRuntime } from "@utils/runtimeManager";
 import { initPluginBaseConfig } from "@utils/pluginBase";
 import { cleanCoreDumps } from "@utils/coreDumpCleaner";
 
@@ -81,6 +81,26 @@ process.on("uncaughtException", (error: Error) => {
   }
   logger.error(`[FATAL] Uncaught exception: ${error.stack || error.message}`);
 });
+
+// Graceful shutdown: when PM2 sends SIGTERM (or systemd, docker stop, etc.),
+// trigger the runtime's dispose chain so plugins can clean up resources
+// (timers, listeners, child processes, temp files) before the process exits.
+let shutdownInProgress = false;
+async function gracefulShutdown(signal: string): Promise<void> {
+  if (shutdownInProgress) return;
+  shutdownInProgress = true;
+  logger.info(`[SHUTDOWN] Received ${signal}, shutting down gracefully...`);
+  try {
+    await shutdownRuntime();
+    logger.info("[SHUTDOWN] Runtime shutdown complete.");
+  } catch (error) {
+    logger.error("[SHUTDOWN] Error during shutdown:", error);
+  }
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
 
 async function run() {
   await startRuntime();
