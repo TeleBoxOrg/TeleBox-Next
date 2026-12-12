@@ -107,6 +107,27 @@ test('close() compacts the patch log to one snapshot line', async () => {
   }
 });
 
+test('repeated small writes append minimal ops, not whole-state copies', async () => {
+  const dir = tmpDir();
+  try {
+    const file = path.join(dir, 'big.json');
+    const db = await openStore(file, { cache: { a: { n: 0 }, b: { n: 0 } } });
+    for (let i = 1; i <= 30; i++) {
+      db.data.cache.a.n = i;
+      await db.write();
+    }
+    const jsonl = path.join(dir, 'big.jsonl');
+    const size = fs.statSync(jsonl).size;
+    assert.ok(size < 8192, `log stayed small, got ${size} bytes`);
+    const again = await openStore(file, { cache: {} });
+    assert.equal(again.data.cache.a.n, 30);
+    assert.equal(again.data.cache.b.n, 0);
+    again.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test(':memory: stores stay independent of the registry', async () => {
   const a = await openStore(':memory:', { x: 1 });
   const b = await openStore(':memory:', { x: 2 });
