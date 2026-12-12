@@ -218,6 +218,34 @@ async function getRemotes(): Promise<string[]> {
   }
 }
 
+/**
+ * Fetch every remote independently. `git fetch --all` aborts the whole update
+ * when any single remote is unreachable; here a dead remote is logged and
+ * skipped, and we only fail when NOTHING could be fetched.
+ */
+async function fetchRemoteBranches(): Promise<void> {
+  const remotes = await getRemotes();
+  if (remotes.length === 0) return;
+  const ordered = remotes.includes("origin")
+    ? ["origin", ...remotes.filter((r) => r !== "origin")]
+    : remotes;
+
+  const failures: string[] = [];
+  for (const remote of ordered) {
+    try {
+      await gitExec(["fetch", remote, "--prune"]);
+    } catch (e) {
+      const detail = getErrorMessage(e).split("\n").slice(-1)[0] || String(e);
+      failures.push(`${remote}: ${detail}`);
+      logger.warn(`[update] fetch remote ${remote} failed (continuing):`, detail);
+    }
+  }
+  // Only fail when NOTHING could be fetched — then we truly have no fresh refs.
+  if (failures.length > 0 && failures.length === ordered.length) {
+    throw new Error(`所有远程 fetch 失败:\n${failures.join("\n")}`);
+  }
+}
+
 async function getBranches(): Promise<string[]> {
   try {
     const { stdout } = await gitExec(["branch", "-r"]);
@@ -358,7 +386,7 @@ async function update(force = false, msg: MessageContext) {
     const { remote, branch } = branchInfo;
     const fullBranch = `${remote}/${branch}`;
 
-    await gitExec(["fetch", "--all"]);
+    await fetchRemoteBranches();
     await msg.edit({ text: "🔄 正在拉取最新代码..." });
 
     // package.json 变更 / 本地脏工作区 → 自动走 -f，避免 pull 因冲突静默失败
@@ -703,7 +731,7 @@ async function autoUpdateMainRepo(githubMsg: MessageContext): Promise<void> {
       }
       const { remote, branch } = branchInfo;
 
-      await gitExec(["fetch", "--all"]);
+      await fetchRemoteBranches();
       logger.info(
         `[auto-update] 对齐 ${remote}/${branch}` +
           ((await remotePackageJsonChanged(remote, branch))
