@@ -5,8 +5,7 @@ import type { MessageContext } from "@mtcute/dispatcher";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import path from "path";
 import { getGlobalClient } from "@utils/runtimeManager";
-import { JSONFilePreset } from "lowdb/node";
-import type { Low } from "lowdb";
+import { openStore, type Store } from "@utils/lowdbStore";
 import {
   getCurrentGenerationContext,
   isRuntimeTransitioning,
@@ -188,7 +187,7 @@ interface StatusConfig {
 // ── Health helper functions ─────────────────────────────────────────────
 
 async function initHealthConfig() {
-  const db = await JSONFilePreset<HealthConfig>(healthConfigPath, { ...DEFAULT_CONFIG });
+  const db = await openStore<HealthConfig>(healthConfigPath, { ...DEFAULT_CONFIG });
   let dirty = false;
   for (const [k, v] of Object.entries(DEFAULT_CONFIG) as [keyof HealthConfig, HealthConfig[keyof HealthConfig]][]) {
     if (db.data[k] === undefined) {
@@ -660,7 +659,7 @@ class MemoryPlugin extends Plugin {
   };
 
   // Status template DB
-  private statusDb: Low<StatusConfig> | null = null;
+  private statusDb: Store<StatusConfig> | null = null;
   private readonly STATUS_DB_PATH: string;
 
   constructor() {
@@ -676,7 +675,7 @@ class MemoryPlugin extends Plugin {
 
   private async initStatusDb(): Promise<void> {
     try {
-      this.statusDb = await JSONFilePreset(this.STATUS_DB_PATH, {
+      this.statusDb = await openStore(this.STATUS_DB_PATH, {
         template: DEFAULT_TEMPLATE,
       });
     } catch (error) {
@@ -685,7 +684,7 @@ class MemoryPlugin extends Plugin {
     }
   }
 
-  private async ensureStatusDb(): Promise<Low<StatusConfig>> {
+  private async ensureStatusDb(): Promise<Store<StatusConfig>> {
     if (!this.statusDb) await this.initStatusDb();
     if (!this.statusDb) throw new Error("状态数据库初始化失败");
     return this.statusDb;

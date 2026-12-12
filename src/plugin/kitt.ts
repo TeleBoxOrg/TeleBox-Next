@@ -9,7 +9,7 @@ import { thtml as html, thtml } from "@mtcute/html-parser";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { cronManager } from "@utils/cronManager";
 import * as cron from "cron";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { getGlobalClient } from "@utils/runtimeManager";
 import {
@@ -66,7 +66,7 @@ interface KittTask {
 }
 
 async function getDB() {
-  const db = await JSONFilePreset(filePath, {
+  const db = await openStore(filePath, {
     tasks: [] as KittTask[],
     index: "0",
   });

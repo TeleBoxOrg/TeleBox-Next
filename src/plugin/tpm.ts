@@ -15,7 +15,7 @@ import type { MtcuteMessageContext, MtcuteFileLocation } from "@utils/mtcuteType
 import type { MessageContext } from "@mtcute/dispatcher";
 
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { getPrefixes } from "@utils/pluginManager";
 import { tryGetCurrentGenerationContext, getGlobalClient } from "@utils/runtimeManager";
 import type { Message } from "@mtcute/node";
@@ -437,7 +437,7 @@ async function rebuildPluginDb(db: Awaited<ReturnType<typeof getDatabase>>): Pro
 
 async function getDatabase() {
   const filePath = path.join(createDirectoryInAssets("tpm"), "plugins.json");
-  const db = await JSONFilePreset<Database>(filePath, {});
+  const db = await openStore<Database>(filePath, {});
   return db;
 }
 

@@ -1,4 +1,4 @@
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import * as path from "path";
 import dayjs from "dayjs";
@@ -33,7 +33,7 @@ const COLORS = {
 const ANSI_REGEX = /\x1b\[[0-9;]*m/g;
 
 class Logger {
-  private db!: Awaited<ReturnType<typeof JSONFilePreset<LoggerConfig>>>;
+  private db!: Awaited<ReturnType<typeof openStore<LoggerConfig>>>;
   private level: LogLevel = LogLevel.INFO;
   private readonly DB_NAME = "logger";
   private context: Record<string, string | number | boolean> = {};
@@ -75,7 +75,7 @@ class Logger {
       createDirectoryInAssets(this.DB_NAME),
       "config.json"
     );
-    this.db = await JSONFilePreset<LoggerConfig>(dbPath, { level: LogLevel.INFO });
+    this.db = await openStore<LoggerConfig>(dbPath, { level: LogLevel.INFO });
     this.level = this.db.data.level;
   }
 
