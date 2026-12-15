@@ -22,6 +22,9 @@
       "@utils/*": [
         "./src/utils/*"
       ],
+      "lowdb/node": [
+        "./src/utils/lowdbNodeCompat.ts"
+      ],
       "@mtcute/html-parser": [
         "./src/utils/html"
       ],
