@@ -1,5 +1,5 @@
 import { Plugin } from "@utils/pluginBase";
-import { getPrefixes } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import { thtml as html } from "@mtcute/node";
 import type { MessageContext } from "@mtcute/dispatcher";
 import { logger, LogLevel } from "@utils/logger";

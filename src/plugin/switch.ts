@@ -11,7 +11,7 @@
  */
 import { Plugin } from "@utils/pluginBase";
 import type { MessageContext } from "@mtcute/dispatcher";
-import { getPrefixes } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import {
   loadSwitchState,
   saveSwitchState,

@@ -5,7 +5,7 @@ import { thtml as html } from "@mtcute/html-parser";
 import type { MessageContext } from "@mtcute/dispatcher";
 import type { Peer, User, Chat } from "@mtcute/node";
 import { safeGetMessages, safeGetReplyMessage } from "@utils/safeGetMessages";
-import { getPrefixes } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import { createDirectoryInTemp } from "@utils/pathHelpers";
 import * as fs from "fs";
 import * as path from "path";

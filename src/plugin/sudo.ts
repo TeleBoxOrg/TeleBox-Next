@@ -1,5 +1,5 @@
 import { Plugin } from "@utils/pluginBase";
-import { getPrefixes } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import { SudoDB } from "@utils/sudoDB";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 import { thtml as html } from "@mtcute/html-parser";

@@ -11,7 +11,7 @@ import type { MtcuteMessageContext, MtcuteFileLocation } from "@utils/mtcuteType
 import type { MessageContext } from "@mtcute/dispatcher";
 
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
-import { getPrefixes } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import { tryGetCurrentGenerationContext, getGlobalClient } from "@utils/runtimeManager";
 import type { Message } from "@mtcute/node";
 import { htmlEscape } from "@utils/htmlEscape";
