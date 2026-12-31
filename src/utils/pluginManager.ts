@@ -592,16 +592,6 @@ async function loadPlugins(): Promise<boolean> {
   }
 }
 
-function getLoadedPlugins(): Plugin[] {
-  return [...validPlugins];
-}
-
-function listLoadedPlugins(): string[] {
-  return validPlugins
-    .filter(p => p.name)
-    .map(p => p.name!);
-}
-
 function getPluginPanelAdapters(): PanelSettingsAdapter[] {
   const adapters: PanelSettingsAdapter[] = [];
   for (const plugin of validPlugins) {
@@ -622,7 +612,5 @@ export {
   getPluginEntry,
   dealCommandPluginWithMessage,
   getCommandFromMessage,
-  getLoadedPlugins,
-  listLoadedPlugins,
   getPluginPanelAdapters,
 };
