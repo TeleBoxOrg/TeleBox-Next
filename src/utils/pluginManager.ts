@@ -77,6 +77,14 @@ function shouldPurgeCache(filePath: string): boolean {
   if (!isProjectFile(normalized)) return false;
   if (CACHE_PURGE_EXCLUDE.has(normalized)) return false;
   if (normalized.includes(`${path.sep}node_modules${path.sep}`)) return false;
+  // Only purge plugin subtrees — shared src/utils/** modules hold singletons
+  // (caches, registries, stateful helpers) that must survive hot reloads.
+  if (
+    !normalized.startsWith(USER_PLUGIN_PATH + path.sep) &&
+    !normalized.startsWith(DEFAUTL_PLUGIN_PATH + path.sep)
+  ) {
+    return false;
+  }
   if (!/\.(ts|js|cjs|mjs|cts|mts)$/.test(normalized)) return false;
   return true;
 }
@@ -112,7 +120,16 @@ function purgeModuleCache(modulePaths: Iterable<string>): void {
         }
       }
     } catch (e: unknown) {
-      logger.error("[pluginManager] operation failed:", e);
+      // File may already be deleted so require.resolve throws — still drop
+      // its normalized path from require.cache. Never throw from purge.
+      try {
+        const normalized = normalizePath(filePath);
+        if (shouldPurgeCache(normalized)) {
+          idsToDelete.add(normalized);
+        }
+      } catch {
+        // ignore fallback failure
+      }
     }
   }
 
@@ -539,12 +556,17 @@ async function loadPluginsForRuntime(runtime: TeleBoxRuntime) {
   const { client } = runtime;
 
   // One Dispatcher per runtime generation. mtcute's Dispatcher.for(client)
-  // owns all update handlers; on reload we call dispatcher.destroy() (tracked
-  // as a single lifecycle disposable) instead of removing handlers one by one.
+  // binds onUpdate/onRawUpdate on the shared client; destroy() alone does NOT
+  // unbind them, so explicitly unbind() before destroy() on teardown.
   const dispatcher = Dispatcher.for(client);
   runtime.dispatcher = dispatcher;
   runtime.context.trackDisposable(
     async () => {
+      try {
+        dispatcher.unbind();
+      } catch (error: unknown) {
+        logger.error("[pluginManager] dispatcher.unbind() failed:", error);
+      }
       await dispatcher.destroy();
     },
     { label: `dispatcher:gen-${runtime.generation}` }
@@ -605,6 +627,7 @@ function getPluginPanelAdapters(): PanelSettingsAdapter[] {
 export {
   getPrefixes,
   setPrefixes,
+  shouldPurgeCache,
   loadPlugins,
   loadPluginsForRuntime,
   unloadPluginsForRuntime,
