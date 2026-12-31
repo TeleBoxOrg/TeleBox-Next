@@ -17,17 +17,9 @@
  *
  * Does NOT modify node_modules.
  *
- * Note: logger is imported lazily to avoid circular dependency with logger.ts
- * which imports this module for recordChannelGapFailure/isChannelCircuitBroken.
- *
  * Persistence: channel failure state is saved to disk (JSON) so that
  * breakCount and cooldown escalation survive process restarts.
  */
-
-function getLogger() {
-  // Lazy require to break circular dependency with logger.ts
-  return require("./logger").logger;
-}
 
 import { promises as fs } from "fs";
 import { join } from "path";
@@ -48,11 +40,11 @@ async function loadPersistedState(): Promise<Map<string, FailureRecord>> {
     for (const [channelId, record] of Object.entries(data)) {
       map.set(channelId, { ...record });
     }
-    getLogger().info(`[channelGapBreaker] Loaded ${map.size} persisted channel failure records`);
+    console.info(`[channelGapBreaker] Loaded ${map.size} persisted channel failure records`);
     return map;
   } catch (e: unknown) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-      getLogger().warn("[channelGapBreaker] Failed to load persisted state:", e);
+      console.warn("[channelGapBreaker] Failed to load persisted state:", e);
     }
     return new Map();
   }
@@ -67,7 +59,7 @@ async function savePersistedState(map: Map<string, FailureRecord>): Promise<void
     }
     await fs.writeFile(STATE_FILE, JSON.stringify(data, null, 2), "utf-8");
   } catch (e: unknown) {
-    getLogger().error("[channelGapBreaker] Failed to save persisted state:", e);
+    console.error("[channelGapBreaker] Failed to save persisted state:", e);
   }
 }
 
@@ -226,11 +218,11 @@ function clearMtcuteChannelState(
           // 0 → manager treats as missing-ish / re-seed; better than rejected pts
           await svc.setChannelPts(idNum, 0);
         }
-        getLogger().info(
+        console.info(
           `[channelGapBreaker] mtcute storage pts cleared channel=${idNum} oldPts=${oldPts ?? "?"}`,
         );
       } catch (e: unknown) {
-        getLogger().error("[channelGapBreaker] mtcute storage pts clear failed:", e);
+        console.error("[channelGapBreaker] mtcute storage pts clear failed:", e);
       }
     })();
     cleared = true;
@@ -485,7 +477,7 @@ async function circuitBreakChannel(channelId: string): Promise<void> {
 
     const summary = clearChannelStateOnClient(client, channelId);
     if (summary.cleared) {
-      getLogger().info(
+      console.info(
         `[CircuitBreaker] Cleared pts=${summary.oldPts ?? "?"} for channel ${channelId} — ` +
         `${record.timestamps.length} PTS failures within ${Math.round(FAILURE_WINDOW_MS / 60000)}min window. ` +
         `Cooldown: ${formatCooldown(effectiveCooldown)} (repeat #${record.breakCount}) ` +
@@ -498,7 +490,7 @@ async function circuitBreakChannel(channelId: string): Promise<void> {
     await savePersistedState(failures);
     updateCircuitBrokenCache();
   } catch (e: unknown) {
-    getLogger().error("[channelGapBreaker] operation failed:", e);
+    console.error("[channelGapBreaker] operation failed:", e);
   }
 }
 
@@ -513,7 +505,7 @@ function silentlyClearChannelPts(channelId: string): void {
     if (!client) return;
     clearChannelStateOnClient(client, channelId);
   } catch (e: unknown) {
-    getLogger().error("[channelGapBreaker] operation failed:", e);
+    console.error("[channelGapBreaker] operation failed:", e);
   }
 }
 
@@ -551,7 +543,7 @@ function clearChannelStateOnClient(
           oldPts = tracker.pts.current();
         }
       } catch (e: unknown) {
-        getLogger().error("[channelGapBreaker] operation failed:", e);
+        console.error("[channelGapBreaker] operation failed:", e);
       }
       try {
         if (tracker.timer) {
@@ -565,7 +557,7 @@ function clearChannelStateOnClient(
           tracker.pts.setRequesting(false);
         }
       } catch (e: unknown) {
-        getLogger().error("[channelGapBreaker] operation failed:", e);
+        console.error("[channelGapBreaker] operation failed:", e);
       }
       um.channels.delete(channelId);
       cleared = true;
@@ -626,7 +618,7 @@ function tryGetClient(): unknown {
       return runtime.client;
     }
   } catch (e: unknown) {
-    getLogger().error("[channelGapBreaker] operation failed:", e);
+    console.error("[channelGapBreaker] operation failed:", e);
   }
   return null;
 }
