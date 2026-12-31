@@ -179,3 +179,72 @@ test('shouldPurgeCache only purges plugin subtrees', (t) => {
   `);
 });
 
+test('parseCommandText semantics and bounded alias lookups + pluginManager integration', (t) => {
+  const tmpDir = makeTempCwd(t);
+  runChild(tmpDir, `
+    const assert = require('node:assert/strict');
+    const path = require('node:path');
+    const { parseCommandText } = require(${JSON.stringify(path.join(REPO_ROOT, 'src/utils/commandParse.ts'))});
+    const pm = require(${PLUGIN_MANAGER_ABS});
+
+    class SpyMap extends Map {
+      constructor(entries) { super(entries); this.getCalls = 0; }
+      get(k) { this.getCalls++; return super.get(k); }
+    }
+
+    const aliases = new Map([
+      ['g', 'go'],
+      ['g a', 'go a'],
+      ['g a b', 'go a b'],
+      ['long alias name here', 'x'],
+    ]);
+    const prefixes = ['.', '/'];
+
+    // 1/2/3-word aliases, longest match wins
+    assert.equal(parseCommandText('.g', prefixes, aliases), 'g');
+    assert.equal(parseCommandText('.g a', prefixes, aliases), 'g a');
+    assert.equal(parseCommandText('.g a b', prefixes, aliases), 'g a b');
+    assert.equal(parseCommandText('.g a b extra', prefixes, aliases), 'g a b');
+    assert.equal(parseCommandText('.long alias name here', prefixes, aliases), 'long alias name here');
+    // unaliased simple command falls back to first word
+    assert.equal(parseCommandText('.foo bar baz', prefixes, aliases), 'foo');
+    assert.equal(parseCommandText('!foo', ['!', '.'], aliases), 'foo');
+    // non-alnum command / lone prefix / empty text / no matching prefix
+    assert.equal(parseCommandText('.!!!', prefixes, aliases), null);
+    assert.equal(parseCommandText('.', prefixes, aliases), null);
+    assert.equal(parseCommandText('', prefixes, aliases), null);
+    assert.equal(parseCommandText('#g', prefixes, aliases), null);
+
+    // Bounded .get calls: 200-word message with 3-word max alias -> at most 3 lookups
+    const spy = new SpyMap([
+      ['a b c', 'target'],
+      ['fx0', 'other'],
+    ]);
+    const words = ['fx0'];
+    for (let i = 0; i < 199; i++) words.push('w' + i);
+    const out = parseCommandText('.' + words.join(' '), ['.'], spy);
+    assert.equal(out, 'fx0');
+    assert.ok(spy.getCalls <= 3, 'expected <= 3 aliasMap.get calls, got ' + spy.getCalls);
+
+    // Empty aliasMap -> 0 alias lookups
+    const emptySpy = new SpyMap([]);
+    assert.equal(parseCommandText('.hello world', ['.'], emptySpy), 'hello');
+    assert.equal(emptySpy.getCalls, 0, 'empty aliasMap should skip alias loop');
+
+    // Cached per Map reference (aliasDB replaces Map instance on change, never mutates)
+    const refMap = new Map([['a', 'x']]);
+    assert.equal(parseCommandText('.a b c', ['.'], refMap), 'a');
+    assert.equal(parseCommandText('.a b c', ['.'], refMap), 'a');
+
+    // pluginManager integration: prefixes + empty diyPrefixes fallback
+    pm.setPrefixes([';', '!']);
+    assert.equal(pm.getCommandFromMessage('!foo bar'), 'foo');
+    assert.equal(pm.getCommandFromMessage('!foo', []), 'foo'); // empty diyPrefixes falls back to getPrefixes()
+    assert.equal(pm.getCommandFromMessage('!foo', ['$']), null); // non-empty diyPrefixes overrides
+    assert.equal(pm.getCommandFromMessage('$foo', ['$']), 'foo');
+    assert.equal(pm.getCommandFromMessage('.foo', []), null); // default '.' no longer active
+    assert.equal(pm.getCommandFromMessage({ text: '!cmd arg' }), 'cmd');
+    assert.equal(pm.getCommandFromMessage({ text: '' }), null);
+    assert.equal(pm.getCommandFromMessage(''), null);
+  `);
+});

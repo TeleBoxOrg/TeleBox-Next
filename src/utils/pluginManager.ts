@@ -4,6 +4,7 @@ import { isValidPlugin, Plugin } from "@utils/pluginBase";
 import type { PanelSettingsAdapter } from "@utils/pluginBase";
 import { Dispatcher, MessageContext } from "@mtcute/dispatcher";
 import { getCachedAliasMap } from "./aliasDB";
+import { parseCommandText } from "./commandParse";
 import { getPrefixes, setPrefixes } from "./prefixes";
 import { cronManager } from "./cronManager";
 import { logger } from "./logger";
@@ -167,9 +168,25 @@ async function setPlugins(basePath: string) {
     .readdirSync(basePath)
     .filter((file) => file.endsWith(".ts"));
 
+  // Pre-index aliases by the token before the first literal space. An entry
+  // (alias, final) satisfies `final === cmd || final.startsWith(cmd + " ")`
+  // iff that token equals cmd — avoids filtering all aliases per command.
   const aliasEntries = Array.from(getCachedAliasMap().entries());
+  const aliasesByCmd = new Map<string, Array<[string, string]>>();
+  for (const [original, final] of aliasEntries) {
+    const spaceIdx = final.indexOf(" ");
+    const firstToken = spaceIdx === -1 ? final : final.slice(0, spaceIdx);
+    let bucket = aliasesByCmd.get(firstToken);
+    if (!bucket) {
+      bucket = [];
+      aliasesByCmd.set(firstToken, bucket);
+    }
+    bucket.push([original, final]);
+  }
 
   for (const file of files) {
+    // Synchronous body: no `await` inside the loop, so each directory loads in
+    // one uninterrupted pass with no interleaving microtask gaps.
     const pluginPath = path.resolve(basePath, file);
     const mod = dynamicRequireWithDeps(pluginPath);
     if (!mod) continue;
@@ -186,9 +203,11 @@ async function setPlugins(basePath: string) {
       for (const cmd of cmds) {
         plugins.set(cmd, { plugin });
 
-        const relatedAliases = aliasEntries.filter(
-          ([, final]) => final === cmd || final.startsWith(cmd + " ")
-        );
+        // Space-free cmd matches its whole first-token bucket exactly;
+        // multi-word cmd keys fall back to scanning aliasEntries.
+        const relatedAliases = cmd.includes(" ")
+          ? aliasEntries.filter(([, final]) => final === cmd || final.startsWith(cmd + " "))
+          : aliasesByCmd.get(cmd) || [];
 
         for (const [original, final] of relatedAliases) {
           plugins.set(original, {
@@ -218,40 +237,11 @@ function getCommandFromMessage(
   msg: MessageContext | string,
   diyPrefixes?: string[]
 ): string | null {
-  let pfs = getPrefixes();
-  if (diyPrefixes && diyPrefixes.length > 0) {
-    pfs = diyPrefixes;
-  }
   const text = typeof msg === "string" ? msg : msg.text;
   if (!text) return null;
 
-  const matched = pfs.find((p) => text.startsWith(p));
-  if (!matched) return null;
-
-  const rest = text.slice(matched.length).trim();
-  if (!rest) return null;
-
-  const parts = rest.split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return null;
-
-  const aliasMap = getCachedAliasMap();
-  let aliasCandidate: string | null = null;
-  for (let i = parts.length; i >= 1; i--) {
-    const candidate = parts.slice(0, i).join(" ");
-    if (aliasMap.get(candidate)) {
-      aliasCandidate = candidate;
-      break;
-    }
-  }
-
-  if (aliasCandidate) {
-    return aliasCandidate;
-  }
-
-  const cmd = parts[0];
-  if (/^[a-z0-9_]+$/i.test(cmd)) return cmd;
-
-  return null;
+  const pfs = diyPrefixes && diyPrefixes.length > 0 ? diyPrefixes : getPrefixes();
+  return parseCommandText(text, pfs, getCachedAliasMap());
 }
 
 function isMessageNotModifiedError(error: unknown): boolean {
