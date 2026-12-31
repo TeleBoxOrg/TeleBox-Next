@@ -29,15 +29,16 @@ export function parseCommandText(
 ): string | null {
   if (!text) return null;
 
+  let found = false;
   let matched = "";
   for (let i = 0; i < prefixes.length; i++) {
-    const p = prefixes[i];
-    if (text.startsWith(p)) {
-      matched = p;
+    if (text.startsWith(prefixes[i])) {
+      matched = prefixes[i];
+      found = true;
       break;
     }
   }
-  if (!matched) return null;
+  if (!found || !matched) return null;
 
   const rest = text.slice(matched.length).trim();
   if (!rest) return null;
@@ -46,8 +47,8 @@ export function parseCommandText(
   if (parts.length === 0) return null;
 
   const aliasMap = getAliasMap();
-  const maxAliasWords = getMaxAliasWords(aliasMap);
-  for (let i = Math.min(parts.length, maxAliasWords); i >= 1; i--) {
+  const limit = Math.min(parts.length, getMaxAliasWords(aliasMap));
+  for (let i = limit; i >= 1; i--) {
     const candidate = parts.slice(0, i).join(" ");
     if (aliasMap.get(candidate)) {
       return candidate;
@@ -55,6 +56,5 @@ export function parseCommandText(
   }
 
   const cmd = parts[0];
-  if (CMD_PATTERN.test(cmd)) return cmd;
-  return null;
+  return CMD_PATTERN.test(cmd) ? cmd : null;
 }
