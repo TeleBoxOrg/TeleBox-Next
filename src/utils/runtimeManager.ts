@@ -16,6 +16,7 @@ import {
 } from "./generationContext";
 import { withTimeout } from "./asyncHelpers";
 import { registerRuntimeAccess } from "./runtimeAccess";
+import { runStartupHooks } from "./startupHooks";
 
 export type { DrainResult, GenerationContext };
 
@@ -182,42 +183,9 @@ async function startFreshRuntime(): Promise<TeleBoxRuntime> {
     await loadPluginsForRuntime(runtime);
     // 切换后上线后，编辑之前留下的"正在切换…"通知消息
     await resolvePendingSwitchNotification(runtime.client, "mtcute");
-    // 打开 GitHubBot 绑定群的 channel update 环（mtcute 用户客户端需 openChat
-    // 才会持续 getChannelDifference；否则超活群 pts 脱节后 live 消息静默丢失）
-    void (async () => {
-      try {
-        const mod = require("../plugin/update") as {
-          ensureGithubUpdateChannelOpen?: (client: TelegramClient) => Promise<void>;
-        };
-        await mod.ensureGithubUpdateChannelOpen?.(runtime.client);
-      } catch (e) {
-        logger.warn("[RUNTIME] open GitHub update channel:", e);
-      }
-    })();
-    void (async () => {
-      try {
-        const mod = require("../plugin/update") as {
-          flushPendingStatusDeletes?: () => Promise<void>;
-          flushPendingReactions?: () => Promise<void>;
-        };
-        await mod.flushPendingStatusDeletes?.();
-        // Apply ✅ reactions queued by auto-update BEFORE the restart — now that
-        // the new runtime is fully online (equivalent to the manual-update summary).
-        await mod.flushPendingReactions?.();
-      } catch (e) {
-        logger.warn("[RUNTIME] pending status deletes/reactions:", e);
-      }
-      // Resume autofix steps 4-5 (update plugins + summary) if a fix was in
-      // progress before the restart.
-      try {
-        const mod = require("../plugin/update") as {
-          resumeAutofix?: () => Promise<void>;
-        };
-        await mod.resumeAutofix?.();
-      } catch (e) {
-        logger.warn("[RUNTIME] resume autofix:", e);
-      }
-    })();
+    // Startup hooks registered by plugins (GitHub update channel, pending status
+    // deletes/reactions, resume autofix) run fire-and-forget with error isolation.
+    await runStartupHooks();
     runtime.state = "running";
     return runtime;
   } catch (error) {
