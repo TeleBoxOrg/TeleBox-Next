@@ -108,7 +108,6 @@ async function handleExec(params: { msg: any; command: string; lifecycle: Genera
       `✅ 已开始执行命令…\n` +
       `命令：\`${command}\`\n` +
       `状态：运行中 0s`,
-    parseMode: "markdown",
   });
 
   let stopped = false;
@@ -121,7 +120,6 @@ async function handleExec(params: { msg: any; command: string; lifecycle: Genera
         `✅ 已开始执行命令…\n` +
         `命令：\`${command}\`\n` +
         `状态：运行中 ${cost}s`,
-      parseMode: "markdown",
     }).catch(() => undefined);
   }, 2000, { label: "exec:status-interval" });
 
@@ -143,7 +141,6 @@ async function handleExec(params: { msg: any; command: string; lifecycle: Genera
 
     await msg.edit({
       text: truncate(text),
-      parseMode: "markdown",
     });
   } catch (error) {
     stopped = true;
@@ -157,7 +154,6 @@ async function handleExec(params: { msg: any; command: string; lifecycle: Genera
           `命令：\`${command}\`\n\n` +
           `错误：${String(error)}`
       ),
-      parseMode: "markdown",
     });
   }
 }
