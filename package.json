@@ -81,12 +81,10 @@
     "@types/archiver": "^8.0.0",
     "@types/better-sqlite3": "^9.6.0",
     "@types/big-integer": "^0.0.35",
-    "@types/cron": "^2.0.1",
     "@types/js-yaml": "^4.0.9",
     "@types/lodash": "^4.17.20",
     "@types/node": "^26.1.1",
     "@types/opencc-js": "^1.0.3",
-    "@types/qrcode-terminal": "^0.12.2",
-    "tsx": "^4.22.4"
+    "@types/qrcode-terminal": "^0.12.2"
   }
 }
