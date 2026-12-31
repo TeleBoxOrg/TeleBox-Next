@@ -6,7 +6,9 @@
     "start": "node scripts/run-tsx.cjs ./src/index.ts",
     "tpm": "node scripts/run-tsx.cjs ./src/plugin/tpm.ts",
     "dev": "NODE_ENV=development node scripts/run-tsx.cjs ./src/index.ts",
-    "precompile": "node scripts/precompile-plugins.cjs"
+    "precompile": "node scripts/precompile-plugins.cjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run-tsx.cjs --test scripts/*.test.cjs tests/*.test.cjs"
   },
   "repository": {
     "type": "git",
@@ -85,7 +87,6 @@
     "@types/lodash": "^4.17.20",
     "@types/node": "^26.1.1",
     "@types/opencc-js": "^1.0.3",
-    "@types/qrcode-terminal": "^0.12.2",
-    "vitest": "^5.0.0"
+    "@types/qrcode-terminal": "^0.12.2"
   }
 }
