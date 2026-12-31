@@ -3,7 +3,8 @@ import fs from "fs";
 import { isValidPlugin, Plugin } from "@utils/pluginBase";
 import type { PanelSettingsAdapter } from "@utils/pluginBase";
 import { Dispatcher, MessageContext } from "@mtcute/dispatcher";
-import { AliasDB } from "./aliasDB";
+import { getCachedAliasMap } from "./aliasDB";
+import { getPrefixes, setPrefixes } from "./prefixes";
 import { cronManager } from "./cronManager";
 import { logger } from "./logger";
 import { getErrorMessage } from "./errorHelpers";
@@ -34,6 +35,9 @@ const CACHE_PURGE_EXCLUDE = new Set<string>([
   path.resolve(PROJECT_ROOT, "src/utils/pluginManager.js"),
   path.resolve(PROJECT_ROOT, "src/utils/pluginBase.ts"),
   path.resolve(PROJECT_ROOT, "src/utils/pluginBase.js"),
+  // prefixes.ts owns prefix state; purging resets state and re-logs banner.
+  path.resolve(PROJECT_ROOT, "src/utils/prefixes.ts"),
+  path.resolve(PROJECT_ROOT, "src/utils/prefixes.js"),
   path.resolve(PROJECT_ROOT, "src/utils/cronManager.ts"),
   path.resolve(PROJECT_ROOT, "src/utils/cronManager.js"),
   path.resolve(PROJECT_ROOT, "src/utils/runtimeManager.ts"),
@@ -57,26 +61,6 @@ const CACHE_PURGE_EXCLUDE = new Set<string>([
   // is harmless (stateless) but wasteful — every plugin re-require()s it.
   path.resolve(PROJECT_ROOT, "scripts/cjs-helpers.js"),
 ]);
-
-let prefixes = [".", "。", "$"];
-const envPrefixes =
-  process.env.TB_PREFIX?.split(/\s+/g).filter((p) => p.length > 0) || [];
-if (envPrefixes.length > 0) {
-  prefixes = envPrefixes;
-} else if (process.env.NODE_ENV === "development") {
-  prefixes = ["!", "！"];
-}
-logger.info(
-  `[PREFIXES] ${prefixes.join(" ")} (${envPrefixes.length > 0 ? "" : "可"}使用环境变量 TB_PREFIX 覆盖, 多个前缀用空格分隔)`
-);
-
-function getPrefixes(): string[] {
-  return prefixes;
-}
-
-function setPrefixes(newList: string[]): void {
-  prefixes = newList;
-}
 
 function normalizePath(filePath: string): string {
   return path.resolve(filePath);
@@ -166,9 +150,7 @@ async function setPlugins(basePath: string) {
     .readdirSync(basePath)
     .filter((file) => file.endsWith(".ts"));
 
-  const aliasDB = new AliasDB();
-  const aliasList = aliasDB.list();
-  aliasDB.close();
+  const aliasEntries = Array.from(getCachedAliasMap().entries());
 
   for (const file of files) {
     const pluginPath = path.resolve(basePath, file);
@@ -187,15 +169,15 @@ async function setPlugins(basePath: string) {
       for (const cmd of cmds) {
         plugins.set(cmd, { plugin });
 
-        const relatedAliases = aliasList.filter(
-          (rec) => rec.final === cmd || rec.final.startsWith(cmd + " ")
+        const relatedAliases = aliasEntries.filter(
+          ([, final]) => final === cmd || final.startsWith(cmd + " ")
         );
 
-        for (const rec of relatedAliases) {
-          plugins.set(rec.original, {
+        for (const [original, final] of relatedAliases) {
+          plugins.set(original, {
             plugin,
             original: cmd,
-            aliasFinal: rec.final,
+            aliasFinal: final,
           });
         }
       }
@@ -235,16 +217,15 @@ function getCommandFromMessage(
   const parts = rest.split(/\s+/).filter(Boolean);
   if (parts.length === 0) return null;
 
-  const aliasDB = new AliasDB();
+  const aliasMap = getCachedAliasMap();
   let aliasCandidate: string | null = null;
   for (let i = parts.length; i >= 1; i--) {
     const candidate = parts.slice(0, i).join(" ");
-    if (aliasDB.get(candidate)) {
+    if (aliasMap.get(candidate)) {
       aliasCandidate = candidate;
       break;
     }
   }
-  aliasDB.close();
 
   if (aliasCandidate) {
     return aliasCandidate;
@@ -611,16 +592,6 @@ async function loadPlugins(): Promise<boolean> {
   }
 }
 
-function getLoadedPlugins(): Plugin[] {
-  return [...validPlugins];
-}
-
-function listLoadedPlugins(): string[] {
-  return validPlugins
-    .filter(p => p.name)
-    .map(p => p.name!);
-}
-
 function getPluginPanelAdapters(): PanelSettingsAdapter[] {
   const adapters: PanelSettingsAdapter[] = [];
   for (const plugin of validPlugins) {
@@ -641,7 +612,5 @@ export {
   getPluginEntry,
   dealCommandPluginWithMessage,
   getCommandFromMessage,
-  getLoadedPlugins,
-  listLoadedPlugins,
   getPluginPanelAdapters,
 };

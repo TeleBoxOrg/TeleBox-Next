@@ -15,7 +15,7 @@
 import { Plugin } from "@utils/pluginBase";
 import type { MessageContext } from "@mtcute/dispatcher";
 import { thtml as html } from "@mtcute/html-parser";
-import { getPrefixes } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import { htmlEscape } from "@utils/htmlEscape";
 import { logger } from "@utils/logger";
 import { getErrorMessage } from "@utils/errorHelpers";

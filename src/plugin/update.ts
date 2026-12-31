@@ -1,5 +1,5 @@
 import { Plugin } from "@utils/pluginBase";
-import { getPrefixes } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import type { MessageContext } from "@mtcute/dispatcher";
@@ -8,6 +8,7 @@ import { getGlobalClient } from "@utils/runtimeManager";
 import { executeExit } from "./reload";
 import { logger } from "@utils/logger";
 import { getErrorMessage } from "@utils/errorHelpers";
+import { registerStartupHook } from "@utils/startupHooks";
 import { updateAllPlugins } from "./tpm";
 import { readDisplayVersion } from "@utils/teleboxInfoHelper";
 import * as fs from "fs";
@@ -1178,5 +1179,17 @@ class UpdatePlugin extends Plugin {
     });
   };
 }
+
+registerStartupHook("github update channel", async () => {
+  const client = await getGlobalClient();
+  await ensureGithubUpdateChannelOpen(client);
+});
+
+registerStartupHook("pending status deletes/reactions", async () => {
+  await flushPendingStatusDeletes();
+  await flushPendingReactions();
+});
+
+registerStartupHook("resume autofix", () => resumeAutofix());
 
 export default new UpdatePlugin();

@@ -1,8 +1,8 @@
 import {
   listCommands,
   getPluginEntry,
-  getPrefixes,
 } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import { Plugin } from "@utils/pluginBase";
 import { readDisplayVersion } from "@utils/teleboxInfoHelper";
 import { thtml as html } from "@mtcute/node";

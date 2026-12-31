@@ -256,6 +256,9 @@ export async function startTunnel(port: number): Promise<string> {
 
 async function startTunnelOnce(bin: string, port: number): Promise<string> {
   return new Promise((resolve, reject) => {
+    // 局部 urlResolve：避免模块级单例被上一次启动的 30s 超时回调误清，
+    // 导致新隧道捕获 URL 后 Promise 不 resolve、新链接无法及时持久化/绑定。
+    let urlResolve: ((url: string) => void) | null = null;
     const urlPromise = new Promise<string>((res) => {
       urlResolve = res;
     });
@@ -288,6 +291,13 @@ async function startTunnelOnce(bin: string, port: number): Promise<string> {
             if (url.startsWith("https://")) {
               capturedUrl = url;
               logger.info(`[panel-tunnel] captured URL from ${source}: ${capturedUrl}`);
+              // 无论从 data 事件还是 buffer 轮询捕获，都立即 resolve，
+              // 否则 Promise 会一直挂起（要等 30s 超时才继续），
+              // 导致新 URL 不能及时持久化、miniapp 按钮不更新。
+              if (urlResolve) {
+                urlResolve(capturedUrl);
+                urlResolve = null;
+              }
               return true;
             }
           }

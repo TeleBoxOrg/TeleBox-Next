@@ -1,5 +1,5 @@
 import { Plugin } from "@utils/pluginBase";
-import { getPrefixes } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { thtml as html } from "@mtcute/html-parser";
 import type { MessageContext } from "@mtcute/dispatcher";

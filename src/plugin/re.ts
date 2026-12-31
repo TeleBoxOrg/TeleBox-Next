@@ -1,4 +1,4 @@
-import { getPrefixes } from "@utils/pluginManager";
+import { getPrefixes } from "@utils/prefixes";
 import { Plugin } from "@utils/pluginBase";
 import type { MessageContext } from "@mtcute/dispatcher";
 import { TelegramClient, Message, type InputPeerLike } from "@mtcute/node";
