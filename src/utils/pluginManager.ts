@@ -233,6 +233,8 @@ function listCommands(): string[] {
   return Array.from(plugins.keys()).sort((a, b) => a.localeCompare(b));
 }
 
+const getCachedAlias = () => getCachedAliasMap();
+
 function getCommandFromMessage(
   msg: MessageContext | string,
   diyPrefixes?: string[]
@@ -241,7 +243,7 @@ function getCommandFromMessage(
   if (!text) return null;
 
   const pfs = diyPrefixes && diyPrefixes.length > 0 ? diyPrefixes : getPrefixes();
-  return parseCommandText(text, pfs, getCachedAliasMap());
+  return parseCommandText(text, pfs, getCachedAlias);
 }
 
 function isMessageNotModifiedError(error: unknown): boolean {

@@ -53,6 +53,7 @@ function runChild(cwd, script) {
     0,
     `child exited with status ${res.status}\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`
   );
+  return res;
 }
 
 const GENERATION_CONTEXT_ABS = JSON.stringify(path.join(REPO_ROOT, 'src/utils/generationContext.ts'));
@@ -201,19 +202,19 @@ test('parseCommandText semantics and bounded alias lookups + pluginManager integ
     const prefixes = ['.', '/'];
 
     // 1/2/3-word aliases, longest match wins
-    assert.equal(parseCommandText('.g', prefixes, aliases), 'g');
-    assert.equal(parseCommandText('.g a', prefixes, aliases), 'g a');
-    assert.equal(parseCommandText('.g a b', prefixes, aliases), 'g a b');
-    assert.equal(parseCommandText('.g a b extra', prefixes, aliases), 'g a b');
-    assert.equal(parseCommandText('.long alias name here', prefixes, aliases), 'long alias name here');
+    assert.equal(parseCommandText('.g', prefixes, () => aliases), 'g');
+    assert.equal(parseCommandText('.g a', prefixes, () => aliases), 'g a');
+    assert.equal(parseCommandText('.g a b', prefixes, () => aliases), 'g a b');
+    assert.equal(parseCommandText('.g a b extra', prefixes, () => aliases), 'g a b');
+    assert.equal(parseCommandText('.long alias name here', prefixes, () => aliases), 'long alias name here');
     // unaliased simple command falls back to first word
-    assert.equal(parseCommandText('.foo bar baz', prefixes, aliases), 'foo');
-    assert.equal(parseCommandText('!foo', ['!', '.'], aliases), 'foo');
+    assert.equal(parseCommandText('.foo bar baz', prefixes, () => aliases), 'foo');
+    assert.equal(parseCommandText('!foo', ['!', '.'], () => aliases), 'foo');
     // non-alnum command / lone prefix / empty text / no matching prefix
-    assert.equal(parseCommandText('.!!!', prefixes, aliases), null);
-    assert.equal(parseCommandText('.', prefixes, aliases), null);
-    assert.equal(parseCommandText('', prefixes, aliases), null);
-    assert.equal(parseCommandText('#g', prefixes, aliases), null);
+    assert.equal(parseCommandText('.!!!', prefixes, () => aliases), null);
+    assert.equal(parseCommandText('.', prefixes, () => aliases), null);
+    assert.equal(parseCommandText('', prefixes, () => aliases), null);
+    assert.equal(parseCommandText('#g', prefixes, () => aliases), null);
 
     // Bounded .get calls: 200-word message with 3-word max alias -> at most 3 lookups
     const spy = new SpyMap([
@@ -222,19 +223,19 @@ test('parseCommandText semantics and bounded alias lookups + pluginManager integ
     ]);
     const words = ['fx0'];
     for (let i = 0; i < 199; i++) words.push('w' + i);
-    const out = parseCommandText('.' + words.join(' '), ['.'], spy);
+    const out = parseCommandText('.' + words.join(' '), ['.'], () => spy);
     assert.equal(out, 'fx0');
     assert.ok(spy.getCalls <= 3, 'expected <= 3 aliasMap.get calls, got ' + spy.getCalls);
 
     // Empty aliasMap -> 0 alias lookups
     const emptySpy = new SpyMap([]);
-    assert.equal(parseCommandText('.hello world', ['.'], emptySpy), 'hello');
+    assert.equal(parseCommandText('.hello world', ['.'], () => emptySpy), 'hello');
     assert.equal(emptySpy.getCalls, 0, 'empty aliasMap should skip alias loop');
 
     // Cached per Map reference (aliasDB replaces Map instance on change, never mutates)
     const refMap = new Map([['a', 'x']]);
-    assert.equal(parseCommandText('.a b c', ['.'], refMap), 'a');
-    assert.equal(parseCommandText('.a b c', ['.'], refMap), 'a');
+    assert.equal(parseCommandText('.a b c', ['.'], () => refMap), 'a');
+    assert.equal(parseCommandText('.a b c', ['.'], () => refMap), 'a');
 
     // pluginManager integration: prefixes + empty diyPrefixes fallback
     pm.setPrefixes([';', '!']);
@@ -247,4 +248,47 @@ test('parseCommandText semantics and bounded alias lookups + pluginManager integ
     assert.equal(pm.getCommandFromMessage({ text: '' }), null);
     assert.equal(pm.getCommandFromMessage(''), null);
   `);
+});
+
+test('plainChat getCommandFromMessage never stats alias.db eagerly', (t) => {
+  const tmpDir = makeTempCwd(t);
+  const res = runChild(tmpDir, `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const pm = require(${PLUGIN_MANAGER_ABS});
+
+    pm.setPrefixes(['.', '/']);
+    // Warm up once before patching so initial module/dir setup is excluded.
+    pm.getCommandFromMessage('hello world');
+
+    let aliasStatCount = 0;
+    const origStatSync = fs.statSync;
+    fs.statSync = function (p, ...rest) {
+      if (typeof p === 'string' && p.includes('alias.db')) aliasStatCount++;
+      return origStatSync.call(this, p, ...rest);
+    };
+    try {
+      for (let i = 0; i < 5000; i++) {
+        const msg = i % 2 === 0 ? 'hello world ' + i : '日常聊天消息，不是命令 ' + i;
+        assert.equal(pm.getCommandFromMessage(msg), null);
+      }
+      assert.equal(pm.getCommandFromMessage('hello world'), null);
+      assert.equal(aliasStatCount, 0, 'expected 0 statSync calls on alias.db for plain chat, got ' + aliasStatCount);
+    } finally {
+      fs.statSync = origStatSync;
+    }
+
+    const bench = (input, n) => {
+      for (let i = 0; i < 20000; i++) pm.getCommandFromMessage(input);
+      const start = process.hrtime.bigint();
+      for (let i = 0; i < n; i++) pm.getCommandFromMessage(input);
+      const elapsedSec = Number(process.hrtime.bigint() - start) / 1e9;
+      return Math.round(n / elapsedSec);
+    };
+    const N = 200000;
+    const stringOpsPerSec = bench('hello world plain chat message', N);
+    const objectOpsPerSec = bench({ text: 'hello world plain chat message' }, N);
+    console.log(JSON.stringify({ plainChatStringOpsPerSec: stringOpsPerSec, plainChatObjectOpsPerSec: objectOpsPerSec }));
+  `);
+  process.stdout.write(res.stdout);
 });
