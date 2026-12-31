@@ -8,7 +8,7 @@
  * Only applies the flag on Node.js 22+, as it causes errors on earlier versions.
  * Override file path with TB_LOCALSTORAGE_FILE.
  */
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -39,8 +39,10 @@ const env = { ...process.env };
 // Only add --localstorage-file for Node.js 22+
 if (majorVersion >= 22) {
   const flag = `--localstorage-file=${lsFile}`;
-  const existing = (env.NODE_OPTIONS || '').trim();
-  env.NODE_OPTIONS = existing ? `${existing} ${flag}` : flag;
+  const existing = (env.NODE_OPTIONS || '').trim().split(/\s+/).filter(Boolean)
+    .filter((opt) => !opt.startsWith('--localstorage-file='));
+  existing.push(flag);
+  env.NODE_OPTIONS = existing.join(' ');
 }
 
 // Limit V8 heap to 512 MB — gives headroom for 125+ plugins + mtcute runtime.
@@ -78,9 +80,41 @@ if (!fs.existsSync(path.join(cacheDir, 'cjs-helpers.js'))) {
   }
 }
 
-const r = spawnSync(
+const child = spawn(
   process.execPath,
   ['-r', mtcuteEsmHook, '-r', 'tsconfig-paths/register', '-r', esbuildRegister, ...entryArgs],
   { cwd: root, env, stdio: 'inherit' }
 );
-process.exit(r.status === null ? 1 : r.status);
+
+const forwardedSignals = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+const signalHandlers = {};
+let signalForwarded = false;
+for (const signal of forwardedSignals) {
+  signalHandlers[signal] = () => {
+    if (signalForwarded) {
+      process.exit(1);
+    }
+    signalForwarded = true;
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill(signal);
+    }
+  };
+  process.on(signal, signalHandlers[signal]);
+}
+
+child.on('exit', (code, signal) => {
+  for (const sig of forwardedSignals) {
+    process.removeListener(sig, signalHandlers[sig]);
+  }
+  if (code !== null) {
+    process.exit(code);
+  }
+  if (signal) {
+    try {
+      process.kill(process.pid, signal);
+      setTimeout(() => process.exit(1), 100).unref();
+    } catch {
+      process.exit(1);
+    }
+  }
+});

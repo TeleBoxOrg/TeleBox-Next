@@ -36,16 +36,21 @@ function runNpm(args: string[]): void {
  * @param pkg 包名
  * @param version 版本号（可选）
  */
+const installedCache = new Set<string>();
+
 export function npm_install(pkg: string, version?: string) {
   const fullName = version ? `${pkg}@${version}` : pkg;
+  if (installedCache.has(fullName)) return;
 
   try {
     require.resolve(pkg);
+    installedCache.add(fullName);
     logger.info(`Package "${pkg}" is already installed.`);
   } catch (e: unknown) {
     logger.info(`Installing ${fullName}...`);
     try {
       runNpm(["install", fullName]);
+      installedCache.add(fullName);
       logger.info(`Package "${fullName}" installed successfully.`);
     } catch (error: unknown) {
       const { stderr, message } = getExecErrorOutput(error);
