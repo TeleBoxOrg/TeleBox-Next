@@ -14,7 +14,6 @@ import {
   resolveRuntimeHome,
   savePathCache,
 } from "./paths";
-import { cloneEdition, ensureNpmInstall } from "./install";
 
 /** Names that must stay at runtime home during flat→nested move. */
 const HOME_RESERVED = new Set([
@@ -217,9 +216,9 @@ export function convertNestedToFlat(home: string): EditionLayout {
  * and completePendingNest() moves it into a subdir after PM2 stop.
  */
 export function ensureNestedLayout(
-  options: { prepareMissing?: boolean } = {},
+  _options: { prepareMissing?: boolean } = {},
 ): EditionLayout {
-  const prepareMissing = options.prepareMissing === true;
+  // Pure path resolution only — never clones, runs npm install, or deletes dirs.
   const home = resolveRuntimeHome();
   const cache = loadPathCache();
   let pendingNest: PathCache["pendingNest"] | null = cache.pendingNest ?? null;
@@ -293,32 +292,6 @@ export function ensureNestedLayout(
       mtcute: roots.mtcute,
     });
 
-    // Prepare missing editions as flat siblings if requested
-    if (prepareMissing) {
-      for (const version of ["teleproto", "mtcute"] as const) {
-        if (isValidRepo(roots[version], version)) continue;
-        const flatDest = path.join(home, FLAT_DIR_NAMES[version][0]);
-        if (isValidRepo(flatDest, version)) {
-          roots[version] = flatDest;
-          savePathCache({ [version]: flatDest, runtimeHome: home });
-          continue;
-        }
-        if (!fs.existsSync(flatDest) || fs.readdirSync(flatDest).length === 0) {
-          console.log(
-            `[versionSwitch] 准备 ${FLAT_DIR_NAMES[version][0]} → ${flatDest}`,
-          );
-          cloneEdition(version, flatDest);
-          ensureNpmInstall(flatDest, FLAT_DIR_NAMES[version][0]);
-        } else if (fs.existsSync(path.join(flatDest, "package.json"))) {
-          ensureNpmInstall(flatDest, FLAT_DIR_NAMES[version][0]);
-        }
-        if (isValidRepo(flatDest, version)) {
-          roots[version] = flatDest;
-          savePathCache({ [version]: flatDest, runtimeHome: home });
-        }
-      }
-    }
-
     return { home, roots, pendingNest: null, flat: true };
   }
 
@@ -340,48 +313,9 @@ export function ensureNestedLayout(
     savePathCache({ runtimeHome: home, pendingNest, mtcute: home });
   }
 
-  // Ensure both edition dirs exist (peer clone into home/telebox-xx)
+  // Note existing nested peer paths in cache without cloning missing ones.
   for (const version of ["teleproto", "mtcute"] as const) {
     const dest = path.join(home, PEER_DIR_NAME[version]);
-    const isPendingFlat =
-      pendingNest?.version === version &&
-      path.resolve(pendingNest.from) === path.resolve(home);
-
-    if (isPendingFlat) {
-      // still flat at home — don't clone over it
-      continue;
-    }
-
-    if (isValidRepo(dest, version)) {
-      savePathCache({ [version]: dest, runtimeHome: home });
-      continue;
-    }
-
-    // Cached path elsewhere?
-    const cached = loadPathCache()[version];
-    if (cached && isValidRepo(cached, version) && cached !== dest) {
-      // Prefer nested under home: if dest empty/missing, we could leave external
-      // but user asked for everything under runtime home — clone into dest
-    }
-
-    if (!prepareMissing) {
-      // Plugin path: never block the bot on git clone / npm install
-      if (isValidRepo(dest, version)) {
-        savePathCache({ [version]: dest, runtimeHome: home });
-      }
-      continue;
-    }
-
-    if (!fs.existsSync(dest) || fs.readdirSync(dest).length === 0) {
-      console.log(
-        `[versionSwitch] 在运行时目录下准备 ${PEER_DIR_NAME[version]}`,
-      );
-      cloneEdition(version, dest);
-      ensureNpmInstall(dest, PEER_DIR_NAME[version]);
-    } else if (fs.existsSync(path.join(dest, "package.json"))) {
-      ensureNpmInstall(dest, PEER_DIR_NAME[version]);
-    }
-
     if (isValidRepo(dest, version)) {
       savePathCache({ [version]: dest, runtimeHome: home });
     }
@@ -408,22 +342,6 @@ export function ensureNestedLayout(
   }
   if (latest.mtcute && isValidRepo(latest.mtcute, "mtcute")) {
     roots.mtcute = latest.mtcute;
-  }
-
-  // Validate peer exists for switch target
-  for (const version of ["teleproto", "mtcute"] as const) {
-    if (!isValidRepo(roots[version], version)) {
-      // try force prepare nested (non-pending)
-      if (!(pendingNest?.version === version && roots[version] === home)) {
-        const dest = path.join(home, PEER_DIR_NAME[version]);
-        cloneEdition(version, dest);
-        ensureNpmInstall(dest, PEER_DIR_NAME[version]);
-        if (isValidRepo(dest, version)) {
-          roots[version] = dest;
-          savePathCache({ [version]: dest, runtimeHome: home });
-        }
-      }
-    }
   }
 
   savePathCache({

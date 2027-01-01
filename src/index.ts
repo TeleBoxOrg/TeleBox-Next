@@ -106,4 +106,7 @@ async function run() {
   await startRuntime();
 }
 
-run();
+run().catch((error: unknown) => {
+  logger.error("[FATAL] Runtime failed to start:", error);
+  process.exit(1);
+});

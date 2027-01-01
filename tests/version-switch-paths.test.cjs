@@ -95,6 +95,12 @@ function runIsolated(tmpRoot, { cwd, home, env = {}, code }) {
   const fakePm2 = path.join(fakeBin, 'pm2');
   fs.writeFileSync(fakePm2, '#!/bin/sh\nexit 1\n');
   fs.chmodSync(fakePm2, 0o755);
+  const toolLog = path.join(tmpRoot, 'tool-invocations.log');
+  for (const tool of ['git', 'npm']) {
+    const fakeTool = path.join(fakeBin, tool);
+    fs.writeFileSync(fakeTool, `#!/bin/sh\necho "${tool} $@" >> ${JSON.stringify(toolLog)}\nexit 1\n`);
+    fs.chmodSync(fakeTool, 0o755);
+  }
 
   const resultFile = path.join(tmpRoot, `result-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
   const childFile = path.join(tmpRoot, `child-${path.basename(resultFile)}.cjs`);
@@ -401,33 +407,36 @@ test('pm2StartEdition builds start args, sanitizes NODE_OPTIONS and restores env
 // spawnTsxSync / spawnTsxDetached validation and spawn command construction
 // ---------------------------------------------------------------------------
 
-test('spawnTsxSync runs scripts/run-tsx.cjs via process.execPath with resolved script path and cwd', () => {
+test('spawnTsxSync runs direct node with esbuild preloads, resolved script path and cwd', () => {
   withTempDir('tb-vsp-spawn-', (tmp) => {
     const repo = makeTeleprotoRepo(path.join(tmp, 'repo'));
-    // Replace fake run-tsx.cjs with a tiny node script that records its argv and cwd.
-    fs.writeFileSync(
-      path.join(repo, 'scripts', 'run-tsx.cjs'),
-      "require('node:fs').writeFileSync(process.argv[2] + '.executed', JSON.stringify({ argv2: process.argv[2], cwd: process.cwd() }));\n",
+    fs.symlinkSync(
+      path.join(REPO_ROOT, 'scripts', 'esbuild-register.cjs'),
+      path.join(repo, 'scripts', 'esbuild-register.cjs'),
     );
+    // Dummy script records its own script path (argv[1] for direct node), remaining argv and cwd.
+    const recorder =
+      "require('node:fs').writeFileSync(process.argv[1] + '.executed', JSON.stringify({ script: process.argv[1], argv: process.argv.slice(2), cwd: process.cwd() }));\n";
     const scriptRel = path.join('scripts', 'task.cjs');
     const scriptAbs = path.join(repo, scriptRel);
-    fs.writeFileSync(scriptAbs, '// placeholder script\n');
+    fs.writeFileSync(scriptAbs, recorder);
 
     const childEnv = { ...process.env, NODE_OPTIONS: '' };
     const r1 = spawnTsxSync(repo, scriptRel, { stdio: 'pipe', env: childEnv });
     assert.equal(r1.status, 0, r1.stderr && r1.stderr.toString());
     const rec1 = JSON.parse(fs.readFileSync(scriptAbs + '.executed', 'utf8'));
-    assert.equal(rec1.argv2, scriptAbs);
+    assert.equal(rec1.script, scriptAbs);
+    assert.deepEqual(rec1.argv, []);
     assert.equal(fs.realpathSync(rec1.cwd), fs.realpathSync(repo), 'cwd defaults to repoRoot');
 
     const absOutside = path.join(tmp, 'outside.cjs');
-    fs.writeFileSync(absOutside, '// outside\n');
+    fs.writeFileSync(absOutside, recorder);
     const workCwd = path.join(tmp, 'cwd-override');
     fs.mkdirSync(workCwd);
     const r2 = spawnTsxSync(repo, absOutside, { cwd: workCwd, stdio: 'pipe', env: childEnv });
-    assert.equal(r2.status, 0);
+    assert.equal(r2.status, 0, r2.stderr && r2.stderr.toString());
     const rec2 = JSON.parse(fs.readFileSync(absOutside + '.executed', 'utf8'));
-    assert.equal(rec2.argv2, absOutside, 'absolute script path is not re-joined to repoRoot');
+    assert.equal(rec2.script, absOutside, 'absolute script path is not re-joined to repoRoot');
     assert.equal(fs.realpathSync(rec2.cwd), fs.realpathSync(workCwd), 'explicit options.cwd honoured');
 
     assert.throws(
@@ -435,17 +444,16 @@ test('spawnTsxSync runs scripts/run-tsx.cjs via process.execPath with resolved s
       (err) => err.message === `脚本不存在: ${path.join(repo, 'scripts/missing.cjs')}`,
     );
 
-    const emptyDir = path.join(tmp, 'no-cli');
-    fs.mkdirSync(emptyDir);
+    const noRunner = path.join(tmp, 'no-esbuild-register');
+    fs.mkdirSync(path.join(noRunner, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(noRunner, 'scripts', 'task.cjs'), '// ok\n');
     assert.throws(
-      () => spawnTsxSync(emptyDir, 'anything.cjs', { stdio: 'pipe' }),
-      (err) =>
-        err.message ===
-        `缺少 ${path.join(emptyDir, 'scripts', 'run-tsx.cjs')}（不要依赖 PATH 中的 npx）`,
+      () => spawnTsxSync(noRunner, 'scripts/task.cjs', { stdio: 'pipe' }),
+      /esbuild-register\.cjs/,
     );
 
     // spawnTsxDetached validates synchronously before spawning — safe to assert without launching anything.
-    assert.throws(() => spawnTsxDetached(emptyDir, 'anything.cjs'), /不要依赖 PATH 中的 npx/);
+    assert.throws(() => spawnTsxDetached(noRunner, 'scripts/task.cjs'), /esbuild-register\.cjs/);
     assert.throws(() => spawnTsxDetached(repo, 'scripts/missing.cjs'), /脚本不存在:/);
   });
 });
@@ -454,7 +462,7 @@ test('spawnTsxSync runs scripts/run-tsx.cjs via process.execPath with resolved s
 // Cache / HOME / cwd dependent functions — always in isolated child processes
 // ---------------------------------------------------------------------------
 
-test('resolvePluginIndexPath honours env overrides, validates plugins.json, caches and attempts clone when missing', () => {
+test('resolvePluginIndexPath honours env overrides, validates plugins.json, caches and scans plugin-repos without cloning', () => {
   withTempDir('tb-vsp-plugins-', (tmp) => {
     const homeDir = path.join(tmp, 'home');
     fs.mkdirSync(homeDir);
@@ -489,18 +497,18 @@ test('resolvePluginIndexPath honours env overrides, validates plugins.json, cach
         const arrayErr = errMsg(() => barrel.resolvePluginIndexPath('mtcute'));
         delete process.env.TELEBOX_MTCUTE_PLUGINS;
 
-        // Nothing cached or on disk yet for mtcute -> Next auto-clones index; fake PATH has no git so it throws cleanly.
-        const mtcuteMissingErr = errMsg(() => barrel.resolvePluginIndexPath('mtcute'));
+        // Nothing cached or on disk yet for mtcute -> returns null without throwing or cloning.
+        const mtcuteMissing = barrel.resolvePluginIndexPath('mtcute');
 
-        // Pre-existing plugin index in home/<defaultName> is found on next call without cloning.
-        const homeIdx = path.join(${JSON.stringify(path.dirname(workDir))}, 'TeleBox-Next-Plugins', 'plugins.json');
-        fs.mkdirSync(path.dirname(homeIdx), { recursive: true });
-        fs.writeFileSync(homeIdx, '{}');
-        const fromHomeScan = barrel.resolvePluginIndexPath('mtcute');
+        // PLUGIN_REPOS_DIR = <DEFAULT_SWITCH_HOME>/plugin-repos (derived from HOME at module load).
+        const repoIdx = path.join(${JSON.stringify(homeDir)}, '.telebox-switch', 'plugin-repos', 'TeleBox-Next-Plugins', 'plugins.json');
+        fs.mkdirSync(path.dirname(repoIdx), { recursive: true });
+        fs.writeFileSync(repoIdx, '{}');
+        const fromPluginReposDir = barrel.resolvePluginIndexPath('mtcute');
 
         const cacheFile = path.join(${JSON.stringify(homeDir)}, '.telebox-switch', 'paths.json');
         const cacheOnDisk = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-        writeResult({ fromEnv, fromCache, wrongNameErr, arrayErr, mtcuteMissingErr, fromHomeScan, homeIdx, cacheOnDisk });
+        writeResult({ fromEnv, fromCache, wrongNameErr, arrayErr, mtcuteMissing, fromPluginReposDir, cacheOnDisk });
       `,
     });
 
@@ -511,12 +519,16 @@ test('resolvePluginIndexPath honours env overrides, validates plugins.json, cach
       `TELEBOX_MTCUTE_PLUGINS=${badName} 不是有效的 plugins.json`,
     );
     assert.equal(out.arrayErr, `TELEBOX_MTCUTE_PLUGINS=${arrJson} 不是有效的 plugins.json`);
-    assert.match(out.mtcuteMissingErr, /自动下载插件索引失败/, 'missing index triggers auto-clone and reports failure');
-    assert.equal(out.fromHomeScan, out.homeIdx);
+    assert.equal(out.mtcuteMissing, null, 'missing plugin index returns null (TPM manages plugins)');
+    assert.equal(
+      out.fromPluginReposDir,
+      path.join(homeDir, '.telebox-switch', 'plugin-repos', 'TeleBox-Next-Plugins', 'plugins.json'),
+    );
     assert.equal(out.cacheOnDisk.teleprotoPlugins, tpJson);
-    assert.equal(out.cacheOnDisk.mtcutePlugins, out.fromHomeScan);
+    assert.equal(out.cacheOnDisk.mtcutePlugins, out.fromPluginReposDir);
     assert.equal(out.cacheOnDisk.runtimeHome, path.dirname(workDir));
     assert.ok(!out.cacheOnDisk.pendingNest, 'no pendingNest leaked into cache');
+    assert.equal(fs.existsSync(path.join(tmp, 'tool-invocations.log')), false, 'never invokes git/npm clone');
   });
 });
 

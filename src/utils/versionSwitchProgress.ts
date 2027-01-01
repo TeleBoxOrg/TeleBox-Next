@@ -9,7 +9,7 @@
  */
 import fs from "fs";
 import path from "path";
-import type { TeleBoxVersion } from "./versionSwitchState";
+import type { SwitchNotification, TeleBoxVersion } from "./versionSwitchState";
 import { DEFAULT_SWITCH_HOME } from "./versionSwitchState";
 
 export type ProgressStatus = "pending" | "running" | "done" | "skip" | "fail";
@@ -154,7 +154,7 @@ export function switchInProgressLock(home = DEFAULT_SWITCH_HOME): string {
 }
 
 export function markSwitchInProgress(
-  meta: { source: TeleBoxVersion; target: TeleBoxVersion; reason?: string },
+  meta: { source: TeleBoxVersion; target: TeleBoxVersion; reason?: string; pid?: number },
   home = DEFAULT_SWITCH_HOME,
 ): void {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -163,7 +163,7 @@ export function markSwitchInProgress(
     JSON.stringify(
       {
         ...meta,
-        pid: process.pid,
+        pid: meta.pid ?? process.pid,
         startedAt: Date.now(),
       },
       null,
@@ -171,6 +171,15 @@ export function markSwitchInProgress(
     ),
     { mode: 0o600 },
   );
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
 }
 
 export function clearSwitchInProgress(home = DEFAULT_SWITCH_HOME): void {
@@ -185,20 +194,35 @@ export function clearSwitchInProgress(home = DEFAULT_SWITCH_HOME): void {
 /**
  * True while `.switch go` is running.
  * Used by Memory Monitor to avoid killing the bot mid-switch (progress would freeze).
- * Stale locks older than 40 minutes are ignored.
+ * Dead controller locks (>30s old) and locks older than 40min are ignored/unlinked;
+ * non-terminal progress snapshots only count for 60s after their last heartbeat.
  */
 export function isSwitchInProgress(home = DEFAULT_SWITCH_HOME): boolean {
   try {
     const lock = switchInProgressLock(home);
     if (fs.existsSync(lock)) {
       const st = fs.statSync(lock);
-      if (Date.now() - st.mtimeMs < 40 * 60 * 1000) return true;
-      // stale
-      try { fs.unlinkSync(lock); } catch { /* ignore */ }
+      const ageMs = Date.now() - st.mtimeMs;
+      let pid: number | undefined;
+      try {
+        const raw = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown };
+        if (typeof raw?.pid === "number" && raw.pid > 0) pid = raw.pid;
+      } catch { /* malformed lock */ }
+
+      if (ageMs > 40 * 60 * 1000) {
+        try { fs.unlinkSync(lock); } catch { /* ignore */ }
+      } else {
+        const pidDead = pid !== undefined && pid !== process.pid && !isPidAlive(pid);
+        if (pidDead && ageMs > 30_000) {
+          try { fs.unlinkSync(lock); } catch { /* ignore */ }
+        } else {
+          return true;
+        }
+      }
     }
     const snap = readProgressSnapshot(home);
     if (snap && !snap.done && !snap.failed) {
-      if (Date.now() - (snap.updatedAt || 0) < 40 * 60 * 1000) return true;
+      if (Date.now() - (snap.updatedAt || 0) < 60_000) return true;
     }
   } catch {
     /* ignore */
@@ -215,11 +239,31 @@ export class SwitchProgressReporter {
   private failed = false;
   private finished = false;
   private lastText = "";
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(source: TeleBoxVersion, target: TeleBoxVersion) {
     this.source = source;
     this.target = target;
     this.steps = createSteps();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.finished) return;
+      try {
+        const prev = readProgressSnapshot();
+        if (prev && !prev.done && !prev.failed) {
+          writeProgressSnapshot({ ...prev, updatedAt: Date.now() });
+        }
+      } catch { /* best-effort heartbeat */ }
+    }, 10_000);
+    if (typeof this.heartbeatTimer.unref === "function") {
+      this.heartbeatTimer.unref();
+    }
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
   }
 
   async init(): Promise<void> {
@@ -277,6 +321,7 @@ export class SwitchProgressReporter {
   async fail(message: string): Promise<void> {
     this.failed = true;
     this.finished = true;
+    this.stopHeartbeat();
     clearSwitchInProgress();
     const running = this.steps.find((s) => s.status === "running");
     if (running) {
@@ -291,6 +336,7 @@ export class SwitchProgressReporter {
       if (s.status === "running" || s.status === "pending") s.status = "done";
     }
     this.finished = true;
+    this.stopHeartbeat();
     clearSwitchInProgress();
     this.flush(
       extra ?? "目标版本正在启动，完成后本条消息会显示最终结果。",
@@ -299,7 +345,92 @@ export class SwitchProgressReporter {
 
   async close(): Promise<void> {
     // Keep last snapshot for bot poller / post-mortem; runtimeManager may clear.
+    this.stopHeartbeat();
   }
+}
+
+export function formatSwitchNotificationText(
+  notification: SwitchNotification,
+  currentVersion: TeleBoxVersion,
+): string {
+  const icon = EMOJI[currentVersion];
+  const currentLabel = label(currentVersion);
+  if (notification.failureReason) {
+    const reason = notification.failureReason.slice(0, 1500);
+    return (
+      `❌ 切换失败，已回到 ${currentLabel}\n\n` +
+      `原因：${reason}` +
+      `\n\n已自动恢复原版本，可重新发 .switch go 重试。`
+    );
+  }
+  const other: TeleBoxVersion = currentVersion === "teleproto" ? "mtcute" : "teleproto";
+  const summary = notification.summary ? `\n\n${notification.summary}` : "";
+  return (
+    `🎉 切换完成\n\n` +
+    `现在运行：${icon} ${currentLabel}` +
+    summary +
+    `\n\n再切回去：发 .switch go（会切到 ${label(other)}）。`
+  );
+}
+
+export interface RuntimeReadyMarker {
+  version: TeleBoxVersion;
+  runId: string | null;
+  pid: number;
+  writtenAt: number;
+}
+
+function runtimeReadyMarkerFile(home: string): string {
+  return path.join(home, "runtime-ready.json");
+}
+
+export function writeRuntimeReadyMarker(opts: {
+  version: TeleBoxVersion;
+  runId?: string;
+  home?: string;
+}): void {
+  const home = opts.home ?? DEFAULT_SWITCH_HOME;
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  const file = runtimeReadyMarkerFile(home);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const payload: RuntimeReadyMarker = {
+    version: opts.version,
+    runId: opts.runId ?? process.env.SWITCH_RUN_ID ?? null,
+    pid: process.pid,
+    writtenAt: Date.now(),
+  };
+  fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+export function readRuntimeReadyMarker(
+  home = DEFAULT_SWITCH_HOME,
+): RuntimeReadyMarker | null {
+  try {
+    const file = runtimeReadyMarkerFile(home);
+    if (!fs.existsSync(file)) return null;
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as RuntimeReadyMarker;
+    if (!raw || (raw.version !== "teleproto" && raw.version !== "mtcute")) return null;
+    if (typeof raw.pid !== "number" || typeof raw.writtenAt !== "number") return null;
+    if (raw.runId !== null && typeof raw.runId !== "string") return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+export function clearRuntimeReadyMarker(home = DEFAULT_SWITCH_HOME): void {
+  try {
+    const file = runtimeReadyMarkerFile(home);
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  } catch { /* ignore */ }
+}
+
+export function canPromptInteractiveLogin(
+  isTTY: boolean | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return Boolean(isTTY) && env.TELEBOX_NON_INTERACTIVE !== "1";
 }
 
 /**
