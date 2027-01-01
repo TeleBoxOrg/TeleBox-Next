@@ -13,7 +13,11 @@ import {
   resolveRuntimeHome,
   savePathCache,
 } from "./paths";
-import { cloneEdition, ensureNpmInstall } from "./install";
+import {
+  cloneEdition,
+  ensureNativeModulesCompatible,
+  ensureNpmInstall,
+} from "./install";
 import { ensureNestedLayout } from "./layout";
 
 const PLUGIN_REPOS_DIR = path.join(DEFAULT_SWITCH_HOME, "plugin-repos");
@@ -70,6 +74,8 @@ export function prepareEdition(version: TeleBoxVersion): string {
     }
     if (!isRunnableRepo(resolved, version)) {
       ensureNpmInstall(resolved, path.basename(resolved));
+    } else {
+      ensureNativeModulesCompatible(resolved, path.basename(resolved));
     }
     savePathCache({ [version]: resolved });
     return resolved;
@@ -91,6 +97,8 @@ export function prepareEdition(version: TeleBoxVersion): string {
     if (!isValidRepo(resolved, version)) continue;
     if (!isRunnableRepo(resolved, version)) {
       ensureNpmInstall(resolved, path.basename(resolved));
+    } else {
+      ensureNativeModulesCompatible(resolved, path.basename(resolved));
     }
     if (!isRunnableRepo(resolved, version)) {
       throw new Error(`准备 ${version} 失败: ${resolved}`);

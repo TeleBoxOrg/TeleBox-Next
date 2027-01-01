@@ -350,7 +350,7 @@ test('pm2StartEdition builds start args, sanitizes NODE_OPTIONS and restores env
       const memIdx = startArgs.indexOf('--max-memory-restart');
       assert.ok(memIdx > 0);
       assert.equal(startArgs[memIdx + 1], '512M');
-      assert.deepEqual(startArgs.slice(-5), ['--restart-delay', '5000', '--', '-lc', 'exec node scripts/run-tsx.cjs ./src/index.ts']);
+      assert.deepEqual(startArgs.slice(-5), ['--restart-delay', '5000', '--', '-lc', `exec '${process.execPath}' scripts/run-tsx.cjs ./src/index.ts`]);
       assert.equal(nodeOptionsDuringStart, '--trace-warnings', 'V8 heap and localstorage flags stripped for PM2');
       assert.equal(
         process.env.NODE_OPTIONS,
