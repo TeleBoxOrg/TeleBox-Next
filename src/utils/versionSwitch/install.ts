@@ -47,18 +47,42 @@ export function ensureNpmInstall(repo: string, label: string): void {
   if (hasUsableNodeModules(repo)) return;
   console.log(`[versionSwitch] npm install (${label})…`);
   
-  // Respect mise/node version manager by using project's node via npm exec / npx from repo
+  // Invoke npm-cli.js directly via process.execPath so /usr/bin/env node shebang
+  // resolution never picks a different Node from PATH.
   const nodeBin = process.execPath;
-  const npmCli = path.join(path.dirname(nodeBin), "npm");
-  const install = spawnSync(npmCli, ["install"], {
+  const nodeDir = path.dirname(nodeBin);
+  const bundledNpmCli = path.resolve(
+    nodeDir,
+    "..",
+    "lib",
+    "node_modules",
+    "npm",
+    "bin",
+    "npm-cli.js",
+  );
+  let npmCliJs = fs.existsSync(bundledNpmCli) ? bundledNpmCli : null;
+  if (!npmCliJs) {
+    try {
+      npmCliJs = require.resolve("npm/bin/npm-cli.js", { paths: [nodeBin] });
+    } catch {
+      npmCliJs = null;
+    }
+  }
+  if (!npmCliJs) {
+    throw new Error(`找不到 npm-cli.js（Node: ${nodeBin}）`);
+  }
+  const npmEnv = {
+    ...process.env,
+    PATH: `${nodeDir}:${process.env.PATH || ""}`,
+    // Ensure npm uses the same node version as the controller
+    NODE: nodeBin,
+  };
+  const install = spawnSync(nodeBin, [npmCliJs, "install"], {
     cwd: repo,
     stdio: "inherit",
     timeout: 600_000,
-    env: {
-      ...process.env,
-      // Ensure npm uses the same node version as the controller
-      NODE: nodeBin,
-    },
+    killSignal: "SIGKILL",
+    env: npmEnv,
   });
   if (install.status !== 0) {
     throw new Error(`npm install 失败: ${repo}`);
@@ -66,15 +90,17 @@ export function ensureNpmInstall(repo: string, label: string): void {
   
   // npm 11+ require approve-scripts for native build packages
   console.log(`[versionSwitch] npm approve-scripts (${label})…`);
-  const approve = spawnSync(npmCli, ["approve-scripts", "--allow-scripts-pending"], {
-    cwd: repo,
-    stdio: "inherit",
-    timeout: 60_000,
-    env: {
-      ...process.env,
-      NODE: nodeBin,
+  const approve = spawnSync(
+    nodeBin,
+    [npmCliJs, "approve-scripts", "--allow-scripts-pending"],
+    {
+      cwd: repo,
+      stdio: "inherit",
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+      env: npmEnv,
     },
-  });
+  );
   if (approve.status !== 0) {
     console.warn(`[versionSwitch] npm approve-scripts 返回非零码 (${approve.status}): ${repo} — 继续尝试`);
   }

@@ -3,15 +3,19 @@
  * Standalone version-switch controller.
  *
  * Orchestrates a TeleBox version switch (teleproto ↔ mtcute). It is spawned
- * as a detached child process by the versionSwitch plugin so that the switch
- * survives a PM2 restart of the source bot.
+ * as a detached double-fork child process by the switch plugin so that the
+ * switch survives a PM2 stop of the source bot.
  *
- * Flow:
- *   1. Read ~/.telebox-switch/state.json (created by the source plugin).
- *   2. Offline session convert (teleproto StringSession ↔ mtcute SQLite)
- *      via versionSwitchSessionConvert.ts — NO re-login / SMS.
- *   3. stop source PM2 → migrate plugins/data → start target PM2 →
- *      wait for ready → rollback on failure.
+ * Flow (all steps inside ONE rollback try/catch):
+ *   1. Prepare target edition (clone/npm only if no checkout exists) + config seed.
+ *   2. Stop stale target PM2, offline session convert (before source stop).
+ *   3. Match/install plugins + migrate configs (TPM-managed skip when index absent).
+ *   4. Write full final summary into pendingNotification + inject session,
+ *      stop source PM2. NEVER moves/deletes repo directories.
+ *   5. Clear ready marker, start target PM2 with SWITCH_RUN_ID.
+ *   6. Wait up to 180s for fresh runtime-ready marker AND PM2 online.
+ *   Any failure → failed progress, journal rollback, restore target config,
+ *   restart source (if stopped), failure pendingNotification, clean exit.
  */
 
 import {
@@ -19,13 +23,13 @@ import {
   saveSwitchState,
   DEFAULT_SWITCH_HOME,
   resolveExternalSessionPath,
-  type VersionSwitchState,
-  type SessionSelection,
+  type SwitchNotification,
 } from "./versionSwitchState";
 import {
-  buildCompatibilityReport,
   matchPlugins,
   type PluginIndexEntry,
+  type TeleBoxVersion,
+  type MatchedPlugin,
 } from "./versionSwitchCore";
 import {
   installMatchedPlugins,
@@ -36,108 +40,229 @@ import {
   type InstalledPluginJournal,
   type PluginDataJournal,
 } from "./versionSwitchFs";
-import { execSync, spawnSync } from "child_process";
+import { spawnSync } from "child_process";
 import {
-  resolveRepoRoots,
+  resolveRepoRoot,
   resolvePluginIndexPath,
   spawnTsxSync,
   ensureNestedLayout,
-  completePendingNest,
   pm2StartEdition,
   prepareEdition,
   PEER_DIR_NAME,
   isRunnableRepo,
 } from "./versionSwitchPaths";
+import { isValidRepo } from "./versionSwitch/paths";
 import {
   SwitchProgressReporter,
   markSwitchInProgress,
   clearSwitchInProgress,
+  clearRuntimeReadyMarker,
+  readRuntimeReadyMarker,
+  readProgressSnapshot,
 } from "./versionSwitchProgress";
+import type { RuntimeReadyMarker } from "./versionSwitchProgress";
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 
-// ─── Config ────────────────────────────────────────────────────────────────
-
-// Nested layout under original runtime home (telebox-classic / telebox-next).
-let REPO_ROOTS = resolveRepoRoots({ prepareMissing: false });
-const NESTED = ensureNestedLayout({ prepareMissing: false });
-REPO_ROOTS = NESTED.roots;
-const PLUGIN_INDEX_PATHS: Record<"teleproto" | "mtcute", string> = {
-  teleproto: resolvePluginIndexPath("teleproto"),
-  mtcute: resolvePluginIndexPath("mtcute"),
-};
-
-const PM2_NAMES: Record<"teleproto" | "mtcute", string> = {
+const PM2_NAMES: Record<TeleBoxVersion, string> = {
   teleproto: "telebox",
   mtcute: "telebox-next",
 };
 
-const READY_TIMEOUT_MS = 60_000;
+const READY_TIMEOUT_MS = 180_000;
 const READY_POLL_MS = 2_000;
 
-// ─── Helpers ───────────────────────────────────────────────────────────────
+/** Initialized inside main() only — zero git/clone/PM2 work at module load. */
+let REPO_ROOTS: Record<TeleBoxVersion, string> | null = null;
 
-function getPm2Process(name: string): { name: string; pid: number; pm2_env?: { status: string } } | undefined {
+// ─── Pure exported helpers (safe to unit-test without PM2/MTProto) ──────────
+
+export function resolvePluginPlan(opts: {
+  sourceIndex: Record<string, PluginIndexEntry> | null;
+  targetIndex: Record<string, PluginIndexEntry> | null;
+  targetIdxPath?: string | null;
+  targetIndexPath?: string | null;
+  sourceInstalled?: string[];
+  targetAvailable?: string[];
+}): { install: MatchedPlugin[]; unavailable: string[] } {
+  if (!opts.sourceIndex || !opts.targetIndex) {
+    return { install: [], unavailable: [] };
+  }
+  // Planning is pure: never touches filesystem or calls .replace on index paths.
+  const matched = matchPlugins(
+    opts.sourceInstalled ?? [],
+    opts.sourceIndex,
+    opts.targetIndex,
+    opts.targetAvailable ?? [],
+  );
+  return {
+    install: matched.install.filter((m) => !SYSTEM_PROVIDED_PLUGINS.has(m.name)),
+    unavailable: matched.unavailable.filter((n) => !SYSTEM_PROVIDED_PLUGINS.has(n)),
+  };
+}
+
+function defaultIsPidAlive(pid: number): boolean {
   try {
-    const out = execSync("pm2 jlist", { encoding: "utf8", timeout: 10_000 });
-    const list: Array<{ name: string; pid: number; pm2_env?: { status: string } }> = JSON.parse(out);
-    return list.find((p) => p.name === name);
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+export function isTargetReady(
+  marker: RuntimeReadyMarker | null | undefined,
+  opts: {
+    version: TeleBoxVersion;
+    runId: string;
+    notBeforeMs: number;
+    pm2Online?: boolean;
+    isPidAlive?: (pid: number) => boolean;
+  },
+): boolean {
+  if (!marker) return false;
+  if (opts.pm2Online === false) return false;
+  if (marker.version !== opts.version) return false;
+  if (!marker.runId || marker.runId !== opts.runId) return false;
+  if (typeof marker.writtenAt !== "number" || marker.writtenAt < opts.notBeforeMs) return false;
+  if (typeof marker.pid !== "number" || marker.pid <= 0) return false;
+  const alive = opts.isPidAlive ?? defaultIsPidAlive;
+  return alive(marker.pid);
+}
+
+/**
+ * Pure rollback decision: restart source if stop was attempted/completed or
+ * source PM2 is not currently online; leave a confirmed-online source alone
+ * when stop was never attempted.
+ */
+export function shouldRestartSource(opts: {
+  sourceStopped: boolean;
+  sourceStopAttempted: boolean;
+  sourcePm2Online: boolean;
+}): boolean {
+  return opts.sourceStopped || opts.sourceStopAttempted || !opts.sourcePm2Online;
+}
+
+export function buildFinalSwitchSummary(opts: {
+  source: TeleBoxVersion;
+  target: TeleBoxVersion;
+  unavailable: string[];
+  archivedCount: number;
+  archiveRoot: string;
+  sourceRoot: string;
+  targetRoot: string;
+  syncedCount: number;
+}): string {
+  const sourceLabel = opts.source === "teleproto" ? "TeleBox" : "TeleBox-Next";
+  const targetLabel = opts.target === "teleproto" ? "TeleBox" : "TeleBox-Next";
+  const maxList = 40;
+  let unmatchedBlock: string;
+  if (opts.unavailable.length === 0) {
+    unmatchedBlock = "无（全部已匹配迁移）";
+  } else {
+    const shown = opts.unavailable.slice(0, maxList);
+    const more =
+      opts.unavailable.length > maxList
+        ? `\n…另有 ${opts.unavailable.length - maxList} 个`
+        : "";
+    unmatchedBlock = shown.map((n) => `• ${n}`).join("\n") + more;
+  }
+  return [
+    "—— 切换结果 ——",
+    "",
+    "1) 未迁移成功的插件（目标版无对应项，已归档）：",
+    unmatchedBlock,
+    opts.archivedCount > 0 ? `归档目录：${opts.archiveRoot}` : "",
+    "",
+    `2) 原版本（${sourceLabel}）目录：`,
+    opts.sourceRoot,
+    "",
+    `3) 现在运行（${targetLabel}）目录：`,
+    opts.targetRoot,
+    "",
+    `插件已同步：${opts.syncedCount} 个`,
+  ].filter((line) => line !== "").join("\n");
+}
+
+// ─── PM2 helpers (no shell strings, bounded timeouts) ──────────────────────
+
+function pm2FallbackBin(): string | null {
+  const sibling = path.join(path.dirname(process.execPath), "pm2");
+  return fs.existsSync(sibling) ? sibling : null;
+}
+
+function runPm2Raw(
+  args: string[],
+  timeoutMs: number,
+): { status: number | null; output: string; errorCode?: string } {
+  const opts = {
+    encoding: "utf8" as const,
+    stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"],
+    timeout: timeoutMs,
+  };
+  let res = spawnSync("pm2", args, opts);
+  const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  if (errCode === "ENOENT") {
+    const fallback = pm2FallbackBin();
+    if (fallback) res = spawnSync(fallback, args, opts);
+  }
+  const stdout = typeof res.stdout === "string" ? res.stdout : "";
+  const stderr = typeof res.stderr === "string" ? res.stderr : "";
+  return {
+    status: res.status,
+    output: `${stdout}${stderr}`,
+    errorCode: (res.error as NodeJS.ErrnoException | undefined)?.code,
+  };
+}
+
+function getPm2Process(
+  name: string,
+): { name: string; pid: number; pm2_env?: { status: string } } | undefined {
+  try {
+    const out = runPm2Raw(["jlist"], 10_000);
+    if (out.status !== 0 || !out.output.trim()) return undefined;
+    const start = out.output.indexOf("[");
+    if (start < 0) return undefined;
+    const list = JSON.parse(out.output.slice(start)) as Array<{
+      name: string;
+      pid: number;
+      pm2_env?: { status: string };
+    }>;
+    return Array.isArray(list) ? list.find((p) => p.name === name) : undefined;
   } catch {
     return undefined;
   }
 }
 
 function runPm2(args: string[], label: string, allowMissing = false): void {
-  const result = spawnSync("pm2", args, {
-    stdio: "pipe",
-    timeout: 30_000,
-  });
-  const output = `${result.stdout.toString()}${result.stderr.toString()}`;
+  const result = runPm2Raw(args, 30_000);
   if (result.status !== 0) {
-    if (allowMissing && /not found|doesn't exist|process or namespace not found/i.test(output)) {
+    if (
+      allowMissing &&
+      /not found|doesn't exist|process or namespace not found/i.test(result.output)
+    ) {
       console.log(`[controller] pm2 ${label}: process missing, treated as OK`);
       return;
     }
-    throw new Error(`pm2 ${label} failed: ${output}`);
+    throw new Error(
+      `pm2 ${label} failed (status=${result.status}, err=${result.errorCode ?? "none"}): ${result.output.slice(-1500)}`,
+    );
   }
   console.log(`[controller] pm2 ${label} OK`);
 }
 
 function pm2Stop(name: string): void {
-  if (!getPm2Process(name)) {
+  const proc = getPm2Process(name);
+  if (!proc) {
     console.log(`[controller] pm2 stop ${name}: process missing, treated as OK`);
     return;
   }
-  runPm2(["stop", name], `stop ${name}`);
-}
-
-function pm2StartVersion(version: "teleproto" | "mtcute"): void {
-  // Always --cwd = edition subdir under runtime home (not the home itself).
-  const repo = REPO_ROOTS[version];
-  console.log(`[controller] PM2 start ${version} cwd=${repo} (${PEER_DIR_NAME[version]})`);
-  pm2StartEdition(version, repo, runPm2, getPm2Process);
-}
-
-function pm2(action: "stop" | "start" | "restart", name: string): void {
-  const version = (Object.entries(PM2_NAMES) as Array<["teleproto" | "mtcute", string]>).find(([, pm2Name]) => pm2Name === name)?.[0];
-
-  if (action === "stop") {
-    pm2Stop(name);
+  if (proc.pm2_env?.status === "stopped") {
+    console.log(`[controller] pm2 stop ${name}: already stopped, treated as OK`);
     return;
   }
-
-  if (action === "start" && version) {
-    pm2StartVersion(version);
-    return;
-  }
-
-  if (action === "restart" && version) {
-    pm2Stop(name);
-    pm2StartVersion(version);
-    return;
-  }
-
-  runPm2([action, name], `${action} ${name}`);
+  runPm2(["stop", name], `stop ${name}`, true);
 }
 
 function isPm2Online(name: string): boolean {
@@ -145,33 +270,51 @@ function isPm2Online(name: string): boolean {
   return proc?.pm2_env?.status === "online" && proc.pid > 0;
 }
 
-function loadPluginIndex(version: "teleproto" | "mtcute"): Record<string, PluginIndexEntry> {
-  const raw = fs.readFileSync(PLUGIN_INDEX_PATHS[version], "utf8");
-  return JSON.parse(raw) as Record<string, PluginIndexEntry>;
+function loadPluginIndex(
+  indexPath: string | null,
+): Record<string, PluginIndexEntry> | null {
+  if (!indexPath) return null;
+  try {
+    if (!fs.existsSync(indexPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(indexPath, "utf8")) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, PluginIndexEntry>;
+    }
+    return null;
+  } catch (err) {
+    console.warn(
+      `[controller] failed to read plugin index ${indexPath}:`,
+      err instanceof Error ? err.message : err,
+    );
+    return null;
+  }
 }
 
-function listInstalledPlugins(version: "teleproto" | "mtcute"): string[] {
-  const dir = path.join(REPO_ROOTS[version], "plugins");
+// ─── Controller-internal fs/config helpers ─────────────────────────────────
+
+function roots(): Record<TeleBoxVersion, string> {
+  if (!REPO_ROOTS) throw new Error("REPO_ROOTS not initialized");
+  return REPO_ROOTS;
+}
+
+function listInstalledPlugins(version: TeleBoxVersion): string[] {
+  const dir = path.join(roots()[version], "plugins");
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir).filter((f) => f.endsWith(".ts"));
 }
 
-
 function listTargetNativePluginNames(pluginRepo: string): string[] {
-  if (!fs.existsSync(pluginRepo)) return [];
+  if (!pluginRepo || !fs.existsSync(pluginRepo)) return [];
   const names: string[] = [];
   for (const entry of fs.readdirSync(pluginRepo, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     if (entry.name === "outdated" || entry.name === "scripts" || entry.name.startsWith(".")) continue;
     const dir = path.join(pluginRepo, entry.name);
     const impl = path.join(dir, `${entry.name}.ts`);
-    // Standard plugin package: <name>/<name>.ts
     if (fs.existsSync(impl)) {
       names.push(entry.name);
       continue;
     }
-    // Companion / helper package: directory with any .ts (e.g. sanitizeFileName)
-    // used by multi-file plugins; must be migratable even without plugins.json entry.
     try {
       const hasTs = fs.readdirSync(dir).some((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"));
       if (hasTs) names.push(entry.name);
@@ -179,7 +322,6 @@ function listTargetNativePluginNames(pluginRepo: string): string[] {
   }
   return names;
 }
-
 
 /** Built into src/plugin — never install from plugin repo or migrate user copy. */
 const SYSTEM_PROVIDED_PLUGINS = new Set(["kitt"]);
@@ -194,13 +336,12 @@ function dropUserSpaceSystemPlugins(repoRoot: string): void {
   }
 }
 
-function runSessionConvert(source: "teleproto" | "mtcute", target: "teleproto" | "mtcute"): void {
+function runSessionConvert(source: TeleBoxVersion, target: TeleBoxVersion): void {
   // Always run conversion under mtcute repo (has @mtcute/convert).
-  // Use process.execPath + scripts/run-tsx.cjs — never bare "npx" (PATH may be empty under PM2).
-  const script = path.join(REPO_ROOTS.mtcute, "src", "utils", "versionSwitchSessionConvert.ts");
+  const script = path.join(roots().mtcute, "src", "utils", "versionSwitchSessionConvert.ts");
   console.log(`[controller] Converting session ${source} → ${target} via ${script}`);
-  const result = spawnTsxSync(REPO_ROOTS.mtcute, script, {
-    cwd: REPO_ROOTS.mtcute,
+  const result = spawnTsxSync(roots().mtcute, script, {
+    cwd: roots().mtcute,
     stdio: "inherit",
     timeout: 120_000,
     env: {
@@ -208,422 +349,17 @@ function runSessionConvert(source: "teleproto" | "mtcute", target: "teleproto" |
       SWITCH_SOURCE: source,
       SWITCH_TARGET: target,
       SWITCH_HOME: DEFAULT_SWITCH_HOME,
+      TELEBOX_NON_INTERACTIVE: "1",
     },
   });
-  if (result.status !== 0) {
-    throw new Error(`Session convert ${source}→${target} failed with status ${result.status}`);
-  }
-}
-
-// ─── Main ───────────────────────────────────────────────────────────────────
-
-async function main(): Promise<void> {
-  const state = loadSwitchState(DEFAULT_SWITCH_HOME);
-  const skipLogin = process.env.SWITCH_SKIP_LOGIN === "1";
-  const envSource = process.env.SWITCH_SOURCE as "teleproto" | "mtcute" | undefined;
-  const envTarget = process.env.SWITCH_TARGET as "teleproto" | "mtcute" | undefined;
-
-  let source: "teleproto" | "mtcute";
-  let target: "teleproto" | "mtcute";
-  let extPath: string;
-  let progress: SwitchProgressReporter | null = null;
-
-  if (skipLogin && envSource && envTarget) {
-    // Fast path: session already exists (native or external)
-    source = envSource;
-    target = envTarget;
-    console.log(`[controller] Fast-path switching ${source} → ${target}`);
-
-    const targetSession = state.sessions[target];
-    extPath = resolveExternalSessionPath(target, DEFAULT_SWITCH_HOME) ?? "";
-    if (targetSession.kind === "native") {
-      // Native session — the session lives in the target repo already, no injection needed
-      extPath = "";
-      console.log(`[controller] Target ${target} has native session — no injection needed`);
-    } else if (!extPath) {
-      throw new Error("SWITCH_SKIP_LOGIN set but no session registered for " + target);
-    } else {
-      console.log(`[controller] Using existing external session: ${extPath}`);
-    }
-  } else if (envSource && envTarget) {
-    // Convert path: offline session conversion (no re-login / no SMS)
-    source = envSource;
-    target = envTarget;
-    console.log(`[controller] Converting session then switching ${source} → ${target}`);
-    extPath = "";
-  } else {
+  if (result.status !== 0 || result.error) {
+    const errPart = result.error?.message ? `, error=${result.error.message}` : "";
     throw new Error(
-      "Controller requires SWITCH_SOURCE + SWITCH_TARGET (session convert). " +
-      "Re-login helpers are no longer used.",
+      `Session convert ${source}→${target} failed (status=${result.status}, signal=${result.signal ?? "none"}${errPart})`,
     );
-  }
-
-  // Live progress on the original .switch go message (works after PM2 stop)
-  progress = new SwitchProgressReporter(source, target);
-  markSwitchInProgress({ source, target, reason: "controller" });
-  await progress.init();
-  await progress.set("layout", "running", `准备 ${PEER_DIR_NAME[target]}…`);
-
-  // Prepare target edition (clone + npm install) — may take minutes first time
-  try {
-    const targetRoot = prepareEdition(target);
-    REPO_ROOTS = { ...REPO_ROOTS, [target]: targetRoot };
-    // Seed config.json onto fresh clones ASAP (api_id/hash from source) — zero-config
-    try {
-      ensureEditionConfig(target, source);
-    } catch (e) {
-      console.warn("[controller] early config seed deferred:", e);
-    }
-    // Source must remain resolvable
-    try {
-      const srcRoot = prepareEdition(source);
-      REPO_ROOTS = { ...REPO_ROOTS, [source]: srcRoot };
-    } catch (e) {
-      // Source is current running install — resolve without full prepare
-      REPO_ROOTS = resolveRepoRoots({ prepareMissing: false });
-      REPO_ROOTS[target] = targetRoot;
-    }
-    if (!isRunnableRepo(REPO_ROOTS[target], target)) {
-      throw new Error(`目标版本未就绪: ${REPO_ROOTS[target]}`);
-    }
-    await progress.set("layout", "done", PEER_DIR_NAME[target]);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("[controller] prepare target failed:", err);
-    await progress.fail(msg);
-    await progress.close();
-    process.exit(1);
-  }
-
-  // ── Step 1: Session convert (unless skip) ──────────────────────────
-  if (skipLogin) {
-    await progress.set("convert", "skip", "已有 session");
-  } else {
-    await progress.set("convert", "running");
-    console.log("[controller] Step 1: Converting session offline...");
-    try {
-      runSessionConvert(source, target);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("[controller] Session convert failed:", err);
-      await progress.fail(msg);
-      state.pendingTransaction = null;
-      state.pendingLogin = null;
-      state.stagedSecrets = {};
-      saveSwitchState(state, DEFAULT_SWITCH_HOME);
-      await progress.close();
-      process.exit(1);
-    }
-    extPath = resolveExternalSessionPath(target, DEFAULT_SWITCH_HOME) ?? "";
-    if (!extPath) {
-      await progress.fail("Session convert succeeded but external session path is missing");
-      await progress.close();
-      throw new Error("Session convert succeeded but external session path is missing");
-    }
-    console.log(`[controller] Converted session ready: ${extPath}`);
-    await progress.set("convert", "done");
-  }
-
-  // ── Step 2: Match and install plugins ────────────────────────────────
-  console.log("[controller] Step 2: Matching plugins...");
-  await progress.set("plugins", "running");
-  const sourceIndex = loadPluginIndex(source);
-  const targetIndex = loadPluginIndex(target);
-  const sourceInstalled = listInstalledPlugins(source);
-  const targetPluginRepo = PLUGIN_INDEX_PATHS[target].replace(/\/plugins\.json$/, "");
-  const targetAvailable = listTargetNativePluginNames(targetPluginRepo);
-  const matched = matchPlugins(
-    sourceInstalled,
-    sourceIndex,
-    targetIndex,
-    targetAvailable,
-  );
-  // kitt (and similar) ship as system plugins — do not install/archive user copies
-  // or merge their assets (see SKIP_PLUGIN_DATA_MIGRATION).
-  const install = matched.install.filter((m) => !SYSTEM_PROVIDED_PLUGINS.has(m.name));
-  const unavailable = matched.unavailable.filter((n) => !SYSTEM_PROVIDED_PLUGINS.has(n));
-  dropUserSpaceSystemPlugins(REPO_ROOTS[source]);
-  dropUserSpaceSystemPlugins(REPO_ROOTS[target]);
-
-  const txId = state.pendingTransaction ?? String(Date.now());
-  const backupRoot = path.join(DEFAULT_SWITCH_HOME, "backups", txId);
-  const archiveRoot = path.join(DEFAULT_SWITCH_HOME, "archives", `${source}-to-${target}`, txId);
-  let pluginJournal: InstalledPluginJournal | null = null;
-  let dataJournal: PluginDataJournal | null = null;
-  let archivedCount = 0;
-
-  console.log(
-    `[controller] Plugins: ${install.length} install, ${unavailable.length} unavailable (archive)`,
-  );
-  await progress.set(
-    "plugins",
-    install.length > 0 ? "running" : "done",
-    install.length > 0 ? `安装 ${install.length} 个` : "无需安装",
-  );
-
-  try {
-    // Archive plugins that have no counterpart on the target version
-    // (source file + assets/<plugin>/ configs) so nothing is silently lost.
-    if (unavailable.length > 0) {
-      await progress.set("archive", "running", `${unavailable.length} 个`);
-      console.log(`[controller] Archiving ${unavailable.length} unmatched plugins → ${archiveRoot}`);
-      const report = archiveUnmatchedPlugins({
-        names: unavailable,
-        sourceVersion: source,
-        targetVersion: target,
-        sourcePluginsDir: path.join(REPO_ROOTS[source], "plugins"),
-        sourceAssetsRoot: path.join(REPO_ROOTS[source], "assets"),
-        archiveRoot,
-      });
-      archivedCount = report.entries.length;
-      console.log(`[controller] Archived ${archivedCount} plugins (see ${archiveRoot}/manifest.json)`);
-      await progress.set("archive", "done", `已保存 ${archivedCount} 个`);
-    } else {
-      await progress.set("archive", "skip", "无");
-    }
-
-    if (install.length > 0) {
-      await progress.set("plugins", "running", `安装 ${install.length} 个…`);
-      pluginJournal = await installMatchedPlugins({
-        matches: install,
-        targetPluginRepo,
-        targetPluginsDir: path.join(REPO_ROOTS[target], "plugins"),
-        backupRoot: path.join(backupRoot, "plugins"),
-      });
-    }
-
-    await progress.set(
-      "plugins",
-      "done",
-      install.length > 0 ? `已同步 ${install.length} 个` : "无需安装",
-    );
-
-    // ── Step 3: Migrate plugin data / configs for ALL installed plugins ──
-    // Always attempt assets migration for matched plugins so configs aren't dropped
-    // even when the target already had a plugin file.
-    console.log("[controller] Step 3: Migrating plugin data/configs...");
-    await progress.set("configs", "running");
-    const migrateNames = install.map((m) => m.name);
-    if (migrateNames.length > 0) {
-      dataJournal = executePluginDataMigration({
-        plugins: migrateNames,
-        sourceAssetsRoot: path.join(REPO_ROOTS[source], "assets"),
-        targetAssetsRoot: path.join(REPO_ROOTS[target], "assets"),
-        backupRoot: path.join(backupRoot, "assets"),
-      });
-      console.log(
-        `[controller] Migrated configs for ${dataJournal.entries.length} plugins with assets`,
-      );
-      await progress.set("configs", "done", `${dataJournal.entries.length} 项`);
-    } else {
-      await progress.set("configs", "skip", "无配置可合并");
-    }
-
-    // ── Step 4: Mark state and stop source ─────────────────────────────
-    console.log("[controller] Step 4: Marking state and stopping source...");
-    await progress.set("stop", "running", "即将离线…");
-    const preSwitchState = loadSwitchState(DEFAULT_SWITCH_HOME);
-    preSwitchState.activeVersion = target;
-    preSwitchState.pendingTransaction = null;
-    // Attach migration summary for the post-switch notification
-    if (preSwitchState.pendingNotification) {
-      // Final summary (paths + unmatched plugin names) is written after nest.
-      preSwitchState.pendingNotification = {
-        ...preSwitchState.pendingNotification,
-        summary: `插件：已同步 ${install.length} 个（详情见完成后的结果）`,
-      };
-    }
-    saveSwitchState(preSwitchState, DEFAULT_SWITCH_HOME);
-
-    // Inject external session into target version's config (only if external).
-    // Re-read state: convert path updates sessions[target] on disk after `state` was loaded.
-    const latestState = loadSwitchState(DEFAULT_SWITCH_HOME);
-    const targetSession = latestState.sessions[target];
-    if (targetSession.kind === "external" && (extPath || targetSession.path)) {
-      injectSessionConfig(target, extPath || targetSession.path);
-    } else {
-      console.log(`[controller] Target ${target} uses native session — skipping injection`);
-      if (target === "mtcute") clearSwitchSessionMarker(target);
-    }
-
-    // Critical: we are about to stop the source bot. This controller MUST already
-    // be outside the bot's process tree (spawned via setsid). Write a heartbeat
-    // so operators can see we reached pre-stop even if the next log never flushes.
-    console.log(
-      `[controller] Pre-stop checkpoint: source=${PM2_NAMES[source]} target=${PM2_NAMES[target]} pid=${process.pid}`,
-    );
-    try {
-      fs.writeFileSync(
-        path.join(DEFAULT_SWITCH_HOME, "controller.alive"),
-        JSON.stringify({ pid: process.pid, at: Date.now(), phase: "pre-stop" }),
-        { mode: 0o600 },
-      );
-    } catch { /* ignore */ }
-
-    // Prefer delete+recreate later for target; for source use stop.
-    // Note: `pm2 stop` with kill_tree will kill children of the bot — controller
-    // must not be a child (see spawnTsxDetached setsid).
-    pm2("stop", PM2_NAMES[source]);
-    console.log(`[controller] Stopped ${source} (${PM2_NAMES[source]})`);
-    try {
-      fs.writeFileSync(
-        path.join(DEFAULT_SWITCH_HOME, "controller.alive"),
-        JSON.stringify({ pid: process.pid, at: Date.now(), phase: "post-stop" }),
-        { mode: 0o600 },
-      );
-    } catch { /* ignore */ }
-    await progress.set("stop", "done", "源 bot 已离线，后续由目标版完成通知");
-
-    // Flatten → nested: move live edition into home/telebox-xx after process stopped (nested layout only)
-    const nestState = ensureNestedLayout();
-    if (nestState.pendingNest) {
-      await progress.set("nest", "running");
-      console.log(
-        `[controller] Nesting flat install into ${PEER_DIR_NAME[nestState.pendingNest.version]}…`,
-      );
-      completePendingNest(nestState.pendingNest, nestState.home);
-      REPO_ROOTS = resolveRepoRoots();
-      console.log(
-        `[controller] Nested layout ready: teleproto=${REPO_ROOTS.teleproto} mtcute=${REPO_ROOTS.mtcute}`,
-      );
-      // Re-inject session into (possibly moved) target path
-      const afterNest = loadSwitchState(DEFAULT_SWITCH_HOME);
-      const sess = afterNest.sessions[target];
-      if (sess.kind === "external" && sess.path) {
-        injectSessionConfig(target, sess.path);
-      }
-      await progress.set("nest", "done");
-    } else {
-      REPO_ROOTS = resolveRepoRoots();
-      await progress.set("nest", "skip", nestState.flat ? "扁平布局，无需整理" : "已是嵌套布局");
-    }
-
-    // ── Step 5: Start target (PM2 --cwd = nested edition dir) ─────────
-    console.log("[controller] Step 5: Starting target...");
-    await progress.set("start", "running", PM2_NAMES[target]);
-    // Drop any leftover process still pointing at flat home
-    for (const name of Object.values(PM2_NAMES)) {
-      const proc = getPm2Process(name);
-      if (proc) {
-        /* start path deletes+recreates target; source already stopped */
-      }
-    }
-    pm2("start", PM2_NAMES[target]);
-
-    await progress.set("start", "done");
-
-    // ── Step 6: Wait for ready ─────────────────────────────────────────
-    console.log("[controller] Step 6: Waiting for target to come online...");
-    await progress.set("ready", "running", "等待上线…");
-    const deadline = Date.now() + READY_TIMEOUT_MS;
-    let ready = false;
-    while (Date.now() < deadline) {
-      if (isPm2Online(PM2_NAMES[target])) {
-        ready = true;
-        break;
-      }
-      await new Promise((r) => setTimeout(r, READY_POLL_MS));
-    }
-
-    if (!ready) {
-      throw new Error(`Target ${target} did not become ready within ${READY_TIMEOUT_MS}ms`);
-    }
-
-    console.log(`[controller] ✅ Switch complete: ${source} → ${target}`);
-    await progress.set("ready", "done", "已上线");
-
-    // Final user-facing summary: unmatched plugins + edition directories (post-nest)
-    try {
-      const finalState = loadSwitchState(DEFAULT_SWITCH_HOME);
-      if (finalState.pendingNotification) {
-        const sourceLabel = source === "teleproto" ? "TeleBox" : "TeleBox-Next";
-        const targetLabel = target === "teleproto" ? "TeleBox" : "TeleBox-Next";
-        const maxList = 40;
-        let unmatchedBlock: string;
-        if (unavailable.length === 0) {
-          unmatchedBlock = "无（全部已匹配迁移）";
-        } else {
-          const shown = unavailable.slice(0, maxList);
-          const more =
-            unavailable.length > maxList
-              ? `\n…另有 ${unavailable.length - maxList} 个`
-              : "";
-          unmatchedBlock =
-            shown.map((n) => `• ${n}`).join("\n") + more;
-        }
-        const lines = [
-          "—— 切换结果 ——",
-          "",
-          "1) 未迁移成功的插件（目标版无对应项，已归档）：",
-          unmatchedBlock,
-          archivedCount > 0 ? `归档目录：${archiveRoot}` : "",
-          "",
-          `2) 原版本（${sourceLabel}）目录：`,
-          REPO_ROOTS[source],
-          "",
-          `3) 现在运行（${targetLabel}）目录：`,
-          REPO_ROOTS[target],
-          "",
-          `插件已同步：${install.length} 个`,
-        ].filter((line) => line !== "");
-        finalState.pendingNotification = {
-          ...finalState.pendingNotification,
-          summary: lines.join("\n"),
-        };
-        saveSwitchState(finalState, DEFAULT_SWITCH_HOME);
-        console.log("[controller] Wrote final switch summary for notification");
-      }
-    } catch (e) {
-      console.warn("[controller] Failed to write final switch summary:", e);
-    }
-
-    await progress.done("目标版本已上线，正在完成最终通知…");
-    clearSwitchInProgress();
-    await progress.close();
-  } catch (err) {
-    console.error("[controller] Switch failed, rolling back...", err);
-    const msg = err instanceof Error ? err.message : String(err);
-    try {
-      await progress?.fail(msg);
-    } catch { /* ignore */ }
-
-    // Rollback: restore plugin data, restore plugins, restart source
-    try {
-      if (dataJournal) restorePluginDataMigration(dataJournal);
-      if (pluginJournal) restoreInstalledPlugins(pluginJournal);
-    } catch (rollbackErr) {
-      console.error("[controller] Rollback (plugins/data) failed:", rollbackErr);
-    }
-
-    try {
-      pm2("stop", PM2_NAMES[target]);
-      pm2("restart", PM2_NAMES[source]);
-      console.log("[controller] ✅ Rollback complete, source restarted.");
-    } catch (rollbackErr) {
-      console.error("[controller] Rollback (PM2) failed:", rollbackErr);
-    }
-
-    const failState = loadSwitchState(DEFAULT_SWITCH_HOME);
-    failState.activeVersion = source; // stay on source
-    failState.pendingTransaction = null;
-    failState.pendingLogin = null;
-    failState.stagedSecrets = {};
-    failState.sessions[target] = { kind: "native" }; // revert to native
-    saveSwitchState(failState, DEFAULT_SWITCH_HOME);
-
-    try {
-      await progress?.close();
-    } catch { /* ignore */ }
-    clearSwitchInProgress();
-    process.exit(1);
   }
 }
 
-/**
- * Fresh clones under runtime home (e.g. telebox/telebox-next) have no config.json.
- * Zero-config switch: seed api_id/api_hash (and optional proxy) from the source
- * edition or any known sibling install so the user never hand-copies credentials.
- */
 function readJsonConfig(file: string): Record<string, unknown> | null {
   try {
     if (!fs.existsSync(file)) return null;
@@ -635,25 +371,24 @@ function readJsonConfig(file: string): Record<string, unknown> | null {
   }
 }
 
-function findSeedConfig(preferVersion?: "teleproto" | "mtcute"): Record<string, unknown> | null {
+function findSeedConfig(preferVersion?: TeleBoxVersion): Record<string, unknown> | null {
+  const r = roots();
   const candidates: string[] = [];
   if (preferVersion) {
-    candidates.push(path.join(REPO_ROOTS[preferVersion], "config.json"));
+    candidates.push(path.join(r[preferVersion], "config.json"));
   }
-  for (const root of Object.values(REPO_ROOTS)) {
+  for (const root of Object.values(r)) {
     candidates.push(path.join(root, "config.json"));
   }
-  // Standalone / legacy locations (before nest)
-  const home = path.dirname(REPO_ROOTS.teleproto) === path.dirname(REPO_ROOTS.mtcute)
-    ? path.dirname(REPO_ROOTS.teleproto)
-    : process.env.HOME || "/root";
+  const home =
+    path.dirname(r.teleproto) === path.dirname(r.mtcute)
+      ? path.dirname(r.teleproto)
+      : process.env.HOME || "/root";
   candidates.push(
     path.join(home, "telebox", "config.json"),
     path.join(home, "telebox-next", "config.json"),
     path.join(home, "telebox-classic", "config.json"),
     path.join(home, "telebox_mtcute", "config.json"),
-    path.join("/root/telebox/config.json"),
-    path.join("/root/telebox-next/config.json"),
   );
 
   const seen = new Set<string>();
@@ -673,18 +408,18 @@ function findSeedConfig(preferVersion?: "teleproto" | "mtcute"): Record<string, 
   return null;
 }
 
-/** Ensure target edition has a usable config.json (create from source if missing). */
-function ensureEditionConfig(
-  version: "teleproto" | "mtcute",
-  seedFrom?: "teleproto" | "mtcute",
-): string {
-  const repo = REPO_ROOTS[version];
+function ensureEditionConfig(version: TeleBoxVersion, seedFrom?: TeleBoxVersion): string {
+  const repo = roots()[version];
   if (!repo || !fs.existsSync(repo)) {
     throw new Error(`目标版本目录不存在: ${repo || version}`);
   }
   const configPath = path.join(repo, "config.json");
   const existing = readJsonConfig(configPath);
-  if (existing && (existing.api_id != null || existing.apiId != null) && (existing.api_hash || existing.apiHash)) {
+  if (
+    existing &&
+    (existing.api_id != null || existing.apiId != null) &&
+    (existing.api_hash || existing.apiHash)
+  ) {
     return configPath;
   }
 
@@ -701,22 +436,27 @@ function ensureEditionConfig(
     api_id: seed.api_id ?? seed.apiId,
     api_hash: seed.api_hash ?? seed.apiHash,
   };
-  // Optional fields users may have customized
-  for (const key of ["proxy", "device_model", "system_version", "app_version", "lang_code", "system_lang_code"]) {
+  for (const key of [
+    "proxy",
+    "device_model",
+    "system_version",
+    "app_version",
+    "lang_code",
+    "system_lang_code",
+  ]) {
     if (seed[key] != null) next[key] = seed[key];
   }
-  // Keep existing session markers if any partial file existed
   if (existing?.session) next.session = existing.session;
   if (existing?._switchSessionPath) next._switchSessionPath = existing._switchSessionPath;
 
   fs.mkdirSync(repo, { recursive: true });
   fs.writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`);
-  console.log(`[controller] Wrote ${configPath} (auto-seeded api credentials for zero-config switch)`);
+  console.log(`[controller] Wrote ${configPath} (auto-seeded api credentials)`);
   return configPath;
 }
 
-function clearSwitchSessionMarker(version: "teleproto" | "mtcute"): void {
-  const configPath = path.join(REPO_ROOTS[version], "config.json");
+function clearSwitchSessionMarker(version: TeleBoxVersion): void {
+  const configPath = path.join(roots()[version], "config.json");
   if (!fs.existsSync(configPath)) return;
   try {
     const config = JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
@@ -727,22 +467,18 @@ function clearSwitchSessionMarker(version: "teleproto" | "mtcute"): void {
   } catch { /* ignore */ }
 }
 
-function injectSessionConfig(version: "teleproto" | "mtcute", extPath: string): void {
-  // Fresh nested clones never ship config.json — seed from the other edition first.
+function injectSessionConfig(version: TeleBoxVersion, extPath: string): void {
   const configPath = ensureEditionConfig(
     version,
     version === "mtcute" ? "teleproto" : "mtcute",
   );
-
   if (version === "teleproto") {
-    // gramjs: config.json.session is the StringSession string
     const sessionStr = fs.readFileSync(extPath, "utf8").trim();
     const config = JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
     config.session = sessionStr;
     fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
     console.log(`[controller] Injected teleproto session into ${configPath}`);
   } else {
-    // mtcute: external SQLite path via _switchSessionPath (see mtcuteClient.ts)
     if (!fs.existsSync(extPath)) {
       throw new Error(`外部 session 文件不存在: ${extPath}`);
     }
@@ -753,8 +489,452 @@ function injectSessionConfig(version: "teleproto" | "mtcute", extPath: string): 
   }
 }
 
-main().catch((err) => {
-  console.error("[controller] Fatal:", err);
-  try { clearSwitchInProgress(); } catch { /* ignore */ }
-  process.exit(1);
-});
+// ─── Main orchestration (single rollback flow) ─────────────────────────────
+
+async function main(): Promise<void> {
+  fs.mkdirSync(DEFAULT_SWITCH_HOME, { recursive: true, mode: 0o700 });
+  try {
+    fs.writeFileSync(
+      path.join(DEFAULT_SWITCH_HOME, "controller.pid"),
+      String(process.pid),
+      { mode: 0o600 },
+    );
+  } catch { /* best-effort pid file */ }
+
+  const skipLogin = process.env.SWITCH_SKIP_LOGIN === "1";
+  const envSource = process.env.SWITCH_SOURCE as TeleBoxVersion | undefined;
+  const envTarget = process.env.SWITCH_TARGET as TeleBoxVersion | undefined;
+  if (
+    (envSource !== "teleproto" && envSource !== "mtcute") ||
+    (envTarget !== "teleproto" && envTarget !== "mtcute") ||
+    envSource === envTarget
+  ) {
+    throw new Error(
+      "Controller requires valid distinct SWITCH_SOURCE + SWITCH_TARGET (teleproto|mtcute).",
+    );
+  }
+  const source: TeleBoxVersion = envSource;
+  const target: TeleBoxVersion = envTarget;
+
+  // Pure path resolution — never clones or moves directories.
+  const initialLayout = ensureNestedLayout({ prepareMissing: false });
+  REPO_ROOTS = { ...initialLayout.roots };
+
+  const progress = new SwitchProgressReporter(source, target);
+  markSwitchInProgress({ source, target, reason: "controller" });
+  await progress.init();
+
+  const initialState = loadSwitchState(DEFAULT_SWITCH_HOME);
+  const chatId = initialState.pendingNotification?.chatId;
+  const msgId = initialState.pendingNotification?.msgId;
+
+  let sourceStopped = false;
+  let sourceStopAttempted = false;
+  let targetStarted = false;
+  let dataJournal: PluginDataJournal | null = null;
+  let pluginJournal: InstalledPluginJournal | null = null;
+  let targetConfigPath = "";
+  let targetConfigBackup: Buffer | null = null;
+  let targetConfigExisted = false;
+
+  try {
+    // ── Prepare target & validate source (no source clone) ──
+    await progress.set("layout", "running", `准备 ${PEER_DIR_NAME[target]}…`);
+    const targetRoot = prepareEdition(target);
+    if (!isRunnableRepo(targetRoot, target)) {
+      throw new Error(`目标版本未就绪: ${targetRoot}`);
+    }
+    let sourceRoot = REPO_ROOTS[source];
+    if (!isValidRepo(sourceRoot, source)) {
+      sourceRoot = resolveRepoRoot(source);
+    }
+    if (!isValidRepo(sourceRoot, source)) {
+      throw new Error(`源版本仓库无效: ${sourceRoot}`);
+    }
+    REPO_ROOTS = { ...REPO_ROOTS, [target]: targetRoot, [source]: sourceRoot };
+
+    // Back up target config raw bytes BEFORE any seeding/injection.
+    targetConfigPath = path.join(targetRoot, "config.json");
+    targetConfigExisted = fs.existsSync(targetConfigPath);
+    targetConfigBackup = targetConfigExisted ? fs.readFileSync(targetConfigPath) : null;
+
+    // Seed config.json ASAP so zero-config switch works; stop stale target PM2 first.
+    pm2Stop(PM2_NAMES[target]);
+    try {
+      ensureEditionConfig(target, source);
+    } catch (e) {
+      console.warn("[controller] early config seed deferred:", e);
+    }
+    await progress.set("layout", "done", targetRoot);
+
+    // Fast path state sanity when skipLogin requested (external/native both valid).
+    if (skipLogin) {
+      const targetSession = initialState.sessions[target];
+      const ext = resolveExternalSessionPath(target, DEFAULT_SWITCH_HOME) ?? "";
+      if (targetSession.kind !== "native" && !ext) {
+        throw new Error("SWITCH_SKIP_LOGIN set but no session registered for " + target);
+      }
+    }
+
+    // ── Step 1: Session convert BEFORE source stop, target PM2 stopped ──
+    let extPath = "";
+    if (skipLogin) {
+      await progress.set("convert", "skip", "已有 session");
+      extPath = resolveExternalSessionPath(target, DEFAULT_SWITCH_HOME) ?? "";
+    } else {
+      await progress.set("convert", "running");
+      pm2Stop(PM2_NAMES[target]);
+      runSessionConvert(source, target);
+      extPath = resolveExternalSessionPath(target, DEFAULT_SWITCH_HOME) ?? "";
+      if (!extPath) {
+        throw new Error("Session convert succeeded but external session path is missing");
+      }
+      console.log(`[controller] Converted session ready: ${extPath}`);
+      await progress.set("convert", "done");
+    }
+
+    // ── Step 2: Match and install plugins (TPM-managed skip if index null) ──
+    console.log("[controller] Step 2: Matching plugins...");
+    await progress.set("plugins", "running");
+    const teleprotoIdxPath = safeResolvePluginIndex("teleproto");
+    const mtcuteIdxPath = safeResolvePluginIndex("mtcute");
+    const pluginIndexPaths: Record<TeleBoxVersion, string | null> = {
+      teleproto: teleprotoIdxPath,
+      mtcute: mtcuteIdxPath,
+    };
+    const sourceIndex = loadPluginIndex(pluginIndexPaths[source]);
+    const targetIndex = loadPluginIndex(pluginIndexPaths[target]);
+    const targetIdxPath = pluginIndexPaths[target];
+    const tpmManaged = !sourceIndex || !targetIndex;
+    const targetPluginRepo = targetIdxPath ? targetIdxPath.replace(/\/plugins\.json$/, "") : "";
+    const sourceInstalled = listInstalledPlugins(source);
+    const targetAvailable = tpmManaged ? [] : listTargetNativePluginNames(targetPluginRepo);
+
+    if (tpmManaged) {
+      console.log("[controller] Plugin index unavailable (TPM-managed plugins) — skipping install/archive");
+    }
+    const plan = resolvePluginPlan({
+      sourceIndex,
+      targetIndex,
+      targetIdxPath,
+      sourceInstalled,
+      targetAvailable,
+    });
+    const install = tpmManaged ? [] : plan.install;
+    const unavailable = tpmManaged ? [] : plan.unavailable;
+    if (!tpmManaged) {
+      dropUserSpaceSystemPlugins(sourceRoot);
+      dropUserSpaceSystemPlugins(targetRoot);
+    }
+
+    const txId = initialState.pendingTransaction ?? String(Date.now());
+    const backupRoot = path.join(DEFAULT_SWITCH_HOME, "backups", txId);
+    const archiveRoot = path.join(DEFAULT_SWITCH_HOME, "archives", `${source}-to-${target}`, txId);
+    let archivedCount = 0;
+
+    if (!tpmManaged && unavailable.length > 0) {
+      await progress.set("archive", "running", `${unavailable.length} 个`);
+      const report = archiveUnmatchedPlugins({
+        names: unavailable,
+        sourceVersion: source,
+        targetVersion: target,
+        sourcePluginsDir: path.join(sourceRoot, "plugins"),
+        sourceAssetsRoot: path.join(sourceRoot, "assets"),
+        archiveRoot,
+      });
+      archivedCount = report.entries.length;
+      await progress.set("archive", "done", `已保存 ${archivedCount} 个`);
+    } else {
+      await progress.set(
+        "archive",
+        "skip",
+        tpmManaged ? "插件由 TPM 管理" : "无",
+      );
+    }
+
+    if (install.length > 0) {
+      await progress.set("plugins", "running", `安装 ${install.length} 个…`);
+      pluginJournal = await installMatchedPlugins({
+        matches: install,
+        targetPluginRepo,
+        targetPluginsDir: path.join(targetRoot, "plugins"),
+        backupRoot: path.join(backupRoot, "plugins"),
+      });
+      await progress.set("plugins", "done", `已同步 ${install.length} 个`);
+    } else {
+      await progress.set(
+        "plugins",
+        tpmManaged ? "skip" : "done",
+        tpmManaged ? "TPM 管理插件，跳过" : "无需安装",
+      );
+    }
+
+    // ── Step 3: Migrate plugin configs ──
+    await progress.set("configs", "running");
+    const migrateNames = install.map((m) => m.name);
+    if (migrateNames.length > 0) {
+      dataJournal = executePluginDataMigration({
+        plugins: migrateNames,
+        sourceAssetsRoot: path.join(sourceRoot, "assets"),
+        targetAssetsRoot: path.join(targetRoot, "assets"),
+        backupRoot: path.join(backupRoot, "assets"),
+      });
+      await progress.set("configs", "done", `${dataJournal.entries.length} 项`);
+    } else {
+      await progress.set("configs", "skip", "无配置可合并");
+    }
+
+    // ── Step 4: Write FULL final summary + inject session BEFORE source stop ──
+    await progress.set("stop", "running", "即将离线…");
+    const summary = buildFinalSwitchSummary({
+      source,
+      target,
+      unavailable,
+      archivedCount,
+      archiveRoot,
+      sourceRoot,
+      targetRoot,
+      syncedCount: install.length,
+    });
+
+    pm2Stop(PM2_NAMES[target]); // ensure target still not holding config/session
+    const latestState = loadSwitchState(DEFAULT_SWITCH_HOME);
+    const targetSession = latestState.sessions[target];
+    if (targetSession.kind === "external" && (extPath || targetSession.path)) {
+      injectSessionConfig(target, extPath || targetSession.path);
+    } else {
+      if (target === "mtcute") clearSwitchSessionMarker(target);
+    }
+
+    const preSwitchState = loadSwitchState(DEFAULT_SWITCH_HOME);
+    preSwitchState.activeVersion = target;
+    preSwitchState.pendingTransaction = null;
+    const pn: SwitchNotification | null = preSwitchState.pendingNotification ?? (
+      typeof chatId === "number" && typeof msgId === "number"
+        ? { chatId, msgId, target }
+        : null
+    );
+    if (pn) {
+      preSwitchState.pendingNotification = {
+        chatId: pn.chatId,
+        msgId: pn.msgId,
+        target,
+        summary,
+      };
+    }
+    saveSwitchState(preSwitchState, DEFAULT_SWITCH_HOME);
+
+    // Never nest/flatten/move user directories.
+    await progress.set("nest", "skip", initialLayout.flat ? "扁平布局" : "保持现有目录布局");
+
+    sourceStopAttempted = true;
+    pm2("stop", PM2_NAMES[source]);
+    sourceStopped = true;
+    console.log(`[controller] Stopped ${source} (${PM2_NAMES[source]})`);
+    await progress.set("stop", "done", "源 bot 已离线");
+
+    // ── Step 5: Start target with unique SWITCH_RUN_ID and fresh ready marker ──
+    await progress.set("start", "running", PM2_NAMES[target]);
+    clearRuntimeReadyMarker(DEFAULT_SWITCH_HOME);
+    const runId = `${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+    const prevRunId = process.env.SWITCH_RUN_ID;
+    process.env.SWITCH_RUN_ID = runId;
+    const startWaitMs = Date.now();
+    try {
+      pm2StartEdition(target, REPO_ROOTS[target], runPm2, getPm2Process);
+      targetStarted = true;
+    } finally {
+      if (prevRunId === undefined) delete process.env.SWITCH_RUN_ID;
+      else process.env.SWITCH_RUN_ID = prevRunId;
+    }
+    await progress.set("start", "done");
+
+    // ── Step 6: Wait for fresh runtime ready marker AND PM2 online ──
+    await progress.set("ready", "running", "等待目标连接并加载插件…");
+    const deadline = Date.now() + READY_TIMEOUT_MS;
+    let lastOnline = false;
+    let lastMarker: RuntimeReadyMarker | null = null;
+    let ready = false;
+    while (Date.now() < deadline) {
+      lastOnline = isPm2Online(PM2_NAMES[target]);
+      lastMarker = readRuntimeReadyMarker(DEFAULT_SWITCH_HOME);
+      if (
+        lastOnline &&
+        isTargetReady(lastMarker, {
+          version: target,
+          runId,
+          notBeforeMs: startWaitMs - 1000,
+          pm2Online: lastOnline,
+        })
+      ) {
+        ready = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, READY_POLL_MS));
+    }
+
+    if (!ready) {
+      const proc = getPm2Process(PM2_NAMES[target]);
+      const pm2Status = proc?.pm2_env?.status ?? "missing";
+      const snap = readProgressSnapshot(DEFAULT_SWITCH_HOME);
+      const markerHint = lastMarker
+        ? `marker={version:${lastMarker.version},runId:${lastMarker.runId},writtenAt:${lastMarker.writtenAt},pid:${lastMarker.pid}}`
+        : "marker=none";
+      throw new Error(
+        `目标版本 ${target} 未在 ${READY_TIMEOUT_MS / 1000}s 内就绪` +
+          `（PM2 status=${pm2Status}, online=${lastOnline}, ${markerHint}, progress=${snap?.text?.split("\n")[0] ?? "none"}）`,
+      );
+    }
+
+    console.log(`[controller] ✅ Switch complete: ${source} → ${target}`);
+    await progress.set("ready", "done", "已上线");
+    await progress.done("目标版本已上线，正在完成最终通知…");
+    clearSwitchInProgress();
+    await progress.close();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[controller] Switch failed, rolling back...", err);
+    try {
+      await progress.fail(msg);
+    } catch { /* ignore */ }
+
+    // Best-effort data/plugin journal rollback (independently guarded).
+    if (dataJournal) {
+      try {
+        restorePluginDataMigration(dataJournal);
+      } catch (e) {
+        console.error("[controller] Rollback data migration failed:", e);
+      }
+    }
+    if (pluginJournal) {
+      try {
+        restoreInstalledPlugins(pluginJournal);
+      } catch (e) {
+        console.error("[controller] Rollback installed plugins failed:", e);
+      }
+    }
+
+    if (targetStarted) {
+      try {
+        pm2Stop(PM2_NAMES[target]);
+      } catch (e) {
+        console.error("[controller] Rollback stop target PM2 failed (non-fatal):", e);
+      }
+    }
+
+    // Always restore target's prior config.json bytes (injection happens before
+    // source stop, so even pre-stop failures can leave target config modified).
+    if (targetConfigPath) {
+      try {
+        if (targetConfigBackup !== null) {
+          fs.writeFileSync(targetConfigPath, targetConfigBackup);
+        } else if (!targetConfigExisted && fs.existsSync(targetConfigPath)) {
+          fs.rmSync(targetConfigPath, { force: true });
+        }
+      } catch (e) {
+        console.error("[controller] Restore target config.json failed:", e);
+      }
+    }
+
+    const restartSource = shouldRestartSource({
+      sourceStopped,
+      sourceStopAttempted,
+      sourcePm2Online: isPm2Online(PM2_NAMES[source]),
+    });
+    if (restartSource) {
+      try {
+        pm2StartEdition(source, REPO_ROOTS[source], runPm2, getPm2Process);
+        if (isPm2Online(PM2_NAMES[source])) {
+          console.log("[controller] ✅ Source restarted after rollback.");
+        } else {
+          console.error(
+            `[controller] Source PM2 ${PM2_NAMES[source]} is NOT online after rollback restart — check PM2 logs!`,
+          );
+        }
+      } catch (e) {
+        console.error("[controller] Failed to restart source PM2:", e);
+      }
+    } else {
+      console.log("[controller] Source is online and stop was not attempted — leaving live source running.");
+    }
+
+    try {
+      const failState = loadSwitchState(DEFAULT_SWITCH_HOME);
+      failState.activeVersion = source;
+      failState.pendingTransaction = null;
+      failState.pendingLogin = null;
+      failState.stagedSecrets = {};
+      if (restartSource && typeof chatId === "number" && typeof msgId === "number") {
+        failState.pendingNotification = {
+          chatId,
+          msgId,
+          target: source,
+          failureReason: msg,
+        };
+      } else {
+        // Live source handles progress.fail via pollSwitchProgress; do not leave
+        // a pendingNotification that a future unrelated restart would replay.
+        failState.pendingNotification = null;
+      }
+      saveSwitchState(failState, DEFAULT_SWITCH_HOME);
+    } catch (e) {
+      console.error("[controller] Failed to write failure switch state:", e);
+    }
+
+    clearSwitchInProgress();
+    try {
+      await progress.close();
+    } catch { /* ignore */ }
+    process.exitCode = 1;
+  }
+}
+
+function safeResolvePluginIndex(version: TeleBoxVersion): string | null {
+  try {
+    return resolvePluginIndexPath(version);
+  } catch (err) {
+    console.warn(
+      `[controller] resolvePluginIndexPath(${version}) failed:`,
+      err instanceof Error ? err.message : err,
+    );
+    return null;
+  }
+}
+
+function pm2(action: "stop" | "start" | "restart", name: string): void {
+  if (action === "stop") {
+    pm2Stop(name);
+    return;
+  }
+  if (action === "start") {
+    const version = (Object.entries(PM2_NAMES) as Array<[TeleBoxVersion, string]>).find(
+      ([, n]) => n === name,
+    )?.[0];
+    if (version && REPO_ROOTS) {
+      pm2StartEdition(version, REPO_ROOTS[version], runPm2, getPm2Process);
+      return;
+    }
+  }
+  runPm2([action, name], `${action} ${name}`);
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error("[controller] Fatal:", err);
+    try { clearSwitchInProgress(); } catch { /* ignore */ }
+    // Backstop: never leave machine with zero bots after a pre-loop failure.
+    try {
+      const srcEnv = process.env.SWITCH_SOURCE;
+      const source: TeleBoxVersion =
+        srcEnv === "teleproto" || srcEnv === "mtcute"
+          ? srcEnv
+          : (loadSwitchState(DEFAULT_SWITCH_HOME).activeVersion ?? "mtcute");
+      if (REPO_ROOTS && !isPm2Online(PM2_NAMES[source])) {
+        pm2StartEdition(source, REPO_ROOTS[source], runPm2, getPm2Process);
+      }
+    } catch (e) {
+      console.error("[controller] Backstop source restart failed:", e);
+    }
+    process.exit(1);
+  });
+}

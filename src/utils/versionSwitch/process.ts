@@ -6,20 +6,75 @@ import {
   type StdioOptions,
 } from "child_process";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import type { TeleBoxVersion } from "../versionSwitchCore";
 import { isRunnableRepo } from "./paths";
 
-function runTsxCli(repoRoot: string): string {
-  const cli = path.join(repoRoot, "scripts", "run-tsx.cjs");
-  if (!fs.existsSync(cli)) {
-    throw new Error(`缺少 ${cli}（不要依赖 PATH 中的 npx）`);
+function esbuildRegisterPath(repoRoot: string): string {
+  const file = path.join(repoRoot, "scripts", "esbuild-register.cjs");
+  if (!fs.existsSync(file)) {
+    throw new Error(`缺少 ${file}（不要依赖 PATH 中的 tsx/npx）`);
   }
-  return cli;
+  return file;
 }
 
 function resolveScriptPath(repoRoot: string, script: string): string {
   return path.isAbsolute(script) ? script : path.join(repoRoot, script);
+}
+
+/**
+ * Direct node argv for running a TS script without scripts/run-tsx.cjs
+ * (which precompiles plugins when .plugin-cache is cold and spawns a grandchild).
+ * Order matters: mtcute ESM resolve hook must load before tsconfig-paths/app code.
+ */
+export function buildDirectNodeArgs(repoRoot: string, scriptPath: string): string[] {
+  const args: string[] = [];
+  const mtcuteHook = path.join(repoRoot, "scripts", "mtcute-esm-resolve.cjs");
+  if (fs.existsSync(mtcuteHook)) {
+    args.push("-r", mtcuteHook);
+  }
+  let tsconfigPaths = "tsconfig-paths/register";
+  try {
+    tsconfigPaths = require.resolve("tsconfig-paths/register", {
+      paths: [repoRoot, __dirname],
+    });
+  } catch { /* fall back to bare specifier resolved via NODE_PATH/preloads */ }
+  args.push("-r", tsconfigPaths, "-r", esbuildRegisterPath(repoRoot), scriptPath);
+  return args;
+}
+
+function cleanChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (!env.PATH) env.PATH = process.env.PATH || "/usr/bin:/bin";
+  const opts = (env.NODE_OPTIONS || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .filter(
+      (opt) =>
+        !opt.startsWith("--max-old-space-size") &&
+        !opt.startsWith("--max-semi-space-size") &&
+        !opt.startsWith("--localstorage-file="),
+    );
+  const major = Number(process.versions.node.split(".")[0]);
+  if (major >= 22) {
+    const homeDir = baseEnv.HOME || os.homedir();
+    const lsFile =
+      baseEnv.TB_LOCALSTORAGE_FILE ||
+      path.join(
+        baseEnv.XDG_CACHE_HOME || path.join(homeDir, ".cache"),
+        "telebox",
+        "node-localstorage",
+      );
+    try {
+      fs.mkdirSync(path.dirname(lsFile), { recursive: true });
+    } catch { /* ignore */ }
+    opts.push(`--localstorage-file=${lsFile}`);
+  }
+  if (opts.length > 0) env.NODE_OPTIONS = opts.join(" ");
+  else delete env.NODE_OPTIONS;
+  return env;
 }
 
 export interface SpawnTsxOptions {
@@ -28,6 +83,7 @@ export interface SpawnTsxOptions {
   stdio?: StdioOptions;
   timeout?: number;
   detached?: boolean;
+  pidFile?: string;
 }
 
 export function spawnTsxSync(
@@ -35,67 +91,86 @@ export function spawnTsxSync(
   script: string,
   options: SpawnTsxOptions = {},
 ): SpawnSyncReturns<Buffer | string> {
-  const cli = runTsxCli(repoRoot);
   const scriptPath = resolveScriptPath(repoRoot, script);
   if (!fs.existsSync(scriptPath)) {
     throw new Error(`脚本不存在: ${scriptPath}`);
   }
-  return spawnSync(process.execPath, [cli, scriptPath], {
+  const args = buildDirectNodeArgs(repoRoot, scriptPath);
+  return spawnSync(process.execPath, args, {
     cwd: options.cwd ?? repoRoot,
-    env: options.env ?? process.env,
+    env: cleanChildEnv(options.env ?? process.env),
     stdio: options.stdio ?? "inherit",
     timeout: options.timeout,
+    killSignal: "SIGKILL",
   });
 }
 
 /**
- * Spawn a long-running switch controller that MUST survive PM2 stop of the bot.
- *
- * Root cause of mid-switch freezes: Node `detached:true` alone does NOT remove
- * the child from PM2's kill tree. When controller runs `pm2 stop telebox`, PM2
- * kills the bot AND every descendant — including the controller. Progress then
- * freezes around "合并插件配置" / "停止当前版本" with no further log lines.
- *
- * Fix: launch via `setsid` so the controller is a new session leader outside
- * the bot process tree; unref the launcher handle.
+ * Deterministic double-fork bootstrap. The short-lived bootstrap spawns the real
+ * controller in a new session (detached:true), atomically writes the real PID,
+ * unrefs the child and exits. The controller is reparented away from the bot's
+ * process tree and session, so PM2 kill_tree / setsid double-fork cannot orphan it
+ * to a dead intermediate pid.
  */
+const DOUBLE_FORK_BOOTSTRAP = `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const args = JSON.parse(process.env.__SWITCH_NODE_ARGS || '[]');
+const cwd = process.env.__SWITCH_CWD || process.cwd();
+const pidFile = process.env.__SWITCH_PID_FILE || '';
+const env = { ...process.env };
+delete env.__SWITCH_NODE_ARGS;
+delete env.__SWITCH_CWD;
+delete env.__SWITCH_PID_FILE;
+const child = spawn(process.execPath, args, { cwd, env, detached: true, stdio: 'inherit' });
+child.on('error', (err) => {
+  console.error('[switch-bootstrap] spawn failed:', err.message);
+  process.exit(1);
+});
+child.on('spawn', () => {
+  if (pidFile) {
+    try {
+      fs.mkdirSync(path.dirname(pidFile), { recursive: true, mode: 0o700 });
+      const tmp = pidFile + '.' + process.pid + '.tmp';
+      fs.writeFileSync(tmp, String(child.pid), { mode: 0o600 });
+      fs.renameSync(tmp, pidFile);
+    } catch (e) {
+      console.error('[switch-bootstrap] pid write failed:', e && e.message);
+    }
+  }
+  child.unref();
+  process.exit(0);
+});
+`;
+
 export function spawnTsxDetached(
   repoRoot: string,
   script: string,
   options: SpawnTsxOptions = {},
 ): ChildProcess {
-  const cli = runTsxCli(repoRoot);
   const scriptPath = resolveScriptPath(repoRoot, script);
   if (!fs.existsSync(scriptPath)) {
     throw new Error(`脚本不存在: ${scriptPath}`);
   }
-  const node = process.execPath;
+  const nodeArgs = buildDirectNodeArgs(repoRoot, scriptPath);
   const cwd = options.cwd ?? repoRoot;
-  const env = options.env ?? process.env;
-  const stdio = options.stdio ?? "ignore";
-  const args = [cli, scriptPath];
+  const env = cleanChildEnv(options.env ?? process.env);
+  const pidFile = options.pidFile ?? env.SWITCH_CONTROLLER_PID_FILE;
 
-  const spawnNode = (): ChildProcess =>
-    spawn(node, args, {
-      cwd,
-      env,
-      stdio,
-      detached: true,
-    });
+  const bootstrapEnv: NodeJS.ProcessEnv = {
+    ...env,
+    __SWITCH_NODE_ARGS: JSON.stringify(nodeArgs),
+    __SWITCH_CWD: cwd,
+  };
+  if (pidFile) bootstrapEnv.__SWITCH_PID_FILE = pidFile;
+  else delete bootstrapEnv.__SWITCH_PID_FILE;
 
-  // setsid: new session → not in PM2 kill tree of the source bot
-  let child: ChildProcess;
-  if (fs.existsSync("/usr/bin/setsid") || fs.existsSync("/bin/setsid")) {
-    const setsidBin = fs.existsSync("/usr/bin/setsid") ? "/usr/bin/setsid" : "/bin/setsid";
-    child = spawn(setsidBin, [node, ...args], {
-      cwd,
-      env,
-      stdio,
-      detached: true,
-    });
-  } else {
-    child = spawnNode();
-  }
+  const child = spawn(process.execPath, ["-e", DOUBLE_FORK_BOOTSTRAP], {
+    cwd,
+    env: bootstrapEnv,
+    stdio: options.stdio ?? "ignore",
+  });
 
   child.on("error", (err: Error) => {
     console.error(

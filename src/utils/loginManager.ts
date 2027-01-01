@@ -5,6 +5,8 @@ import qr from "qrcode-terminal";
 import type { GenerationContext } from "./generationContext";
 import { logger } from "@utils/logger";
 import { withRetry } from "@utils/asyncHelpers";
+import { canPromptInteractiveLogin } from "./versionSwitchProgress";
+export { canPromptInteractiveLogin } from "./versionSwitchProgress";
 import type { ClientInternals } from "./clientInternals";
 
 /** 检查错误是否为 current_user 数据损坏导致的 RangeError */
@@ -140,9 +142,11 @@ export async function initializeClientSession(
 
   // Fast path: if storage already has a valid session, start() will reuse it
   // and start the updates loop automatically (no interactive prompts).
+  const startParams = lifecycle?.signal ? { abortSignal: lifecycle.signal } : {};
+  let lastError: unknown = null;
   try {
     const me = await withRetry(
-      () => client.start(),
+      () => client.start(startParams),
       {
         maxRetries: 3,
         baseDelayMs: 5000,
@@ -155,6 +159,7 @@ export async function initializeClientSession(
       return { meId: me.id ? String(me.id) : undefined };
     }
   } catch (e: unknown) {
+    lastError = e;
     // 根因：current_user 数据损坏（单字节 \x01）导致 _prepare 阶段 RangeError
     // 清理后可直接进入交互式登录流程
     if (isCorruptedCurrentUserError(e)) {
@@ -162,13 +167,14 @@ export async function initializeClientSession(
       await clearCorruptedCurrentUser(client);
       // 单次重试，不再走 withRetry 避免过长等待
       try {
-        const me = await client.start();
+        const me = await client.start(startParams);
         if (me) {
           logger.info(`✅ Login after cleanup: ${me.displayName}.`);
           closeReadlineInterface();
           return { meId: me.id ? String(me.id) : undefined };
         }
       } catch (e2: unknown) {
+        lastError = e2;
         logger.error("[loginManager] Retry after cleanup failed:", e2);
       }
     } else {
@@ -177,6 +183,17 @@ export async function initializeClientSession(
   }
 
   throwIfAborted(lifecycle);
+  // Never block on readline stdin under PM2 (nobody can answer -> fake online hang).
+  if (!canPromptInteractiveLogin(process.stdin.isTTY)) {
+    const detail = lastError
+      ? lastError instanceof Error
+        ? lastError.message
+        : String(lastError)
+      : "unknown";
+    throw new Error(
+      `mtcute 会话未授权或登录失败（非交互模式不进入验证码登录）: ${detail}`,
+    );
+  }
   const useQr = await getUserInput("Use QR code login? [y/N]: ", lifecycle);
   const wantQr = useQr.trim().toLowerCase() === "y";
 

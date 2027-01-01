@@ -27,6 +27,7 @@ import {
 import { markSwitchInProgress, clearSwitchInProgress, 
   readProgressSnapshot,
   clearProgressSnapshot,
+  clearRuntimeReadyMarker,
   isSwitchInProgress,
 } from "@utils/versionSwitchProgress";
 import { thtml as html } from "@mtcute/html-parser";
@@ -175,28 +176,27 @@ function spawnController(source: TeleBoxVersion, target: TeleBoxVersion): void {
         SWITCH_SKIP_LOGIN: "0",
         SWITCH_SOURCE: source,
         SWITCH_TARGET: target,
+        SWITCH_CONTROLLER_PID_FILE: path.join(logDir, "controller.pid"),
+        TELEBOX_NON_INTERACTIVE: "1",
       },
     },
   );
-  child.on("exit", () => {
+  let logClosed = false;
+  const closeLogFd = (): void => {
+    if (logClosed) return;
+    logClosed = true;
     try {
       fs.closeSync(logFd);
     } catch {
       /* ignore */
     }
-  });
-  // Detach fully: parent must not wait, and PM2 must not track this tree.
+  };
+  child.once("exit", closeLogFd);
+  child.once("error", closeLogFd);
+  // Detach fully: parent must not wait; real controller PID is written by
+  // double-fork bootstrap (to SWITCH_CONTROLLER_PID_FILE) and by controller.
   child.unref();
-  try {
-    if (child.pid) {
-      fs.writeFileSync(
-        path.join(logDir, "controller.pid"),
-        String(child.pid),
-        { mode: 0o600 },
-      );
-    }
-  } catch { /* ignore */ }
-  console.log(`[switch] controller spawned pid=${child.pid} log=${logPath} (setsid/out-of-tree)`);
+  console.log(`[switch] controller bootstrap spawned log=${logPath} (double-fork out-of-tree)`);
 }
 
 const plugin = new (class extends Plugin {
@@ -260,16 +260,17 @@ const plugin = new (class extends Plugin {
       return;
     }
     clearProgressSnapshot(DEFAULT_SWITCH_HOME);
+    clearRuntimeReadyMarker(DEFAULT_SWITCH_HOME);
     markSwitchInProgress({ source: current, target, reason: "plugin-go" });
-    state.pendingNotification = {
-      chatId,
-      msgId: msg.id,
-      target,
-    };
-    state.pendingLogin = null;
-    state.stagedSecrets = {};
-    saveSwitchState(state, DEFAULT_SWITCH_HOME);
     try {
+      state.pendingNotification = {
+        chatId,
+        msgId: msg.id,
+        target,
+      };
+      state.pendingLogin = null;
+      state.stagedSecrets = {};
+      saveSwitchState(state, DEFAULT_SWITCH_HOME);
       spawnController(current, target);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -290,32 +291,93 @@ const plugin = new (class extends Plugin {
   }
 })();
 
+function readDeadLockPid(): { pid: number } | "missing" | null {
+  try {
+    const lockFile = path.join(DEFAULT_SWITCH_HOME, "in-progress.lock");
+    if (!fs.existsSync(lockFile)) return "missing";
+    const st = fs.statSync(lockFile);
+    const ageMs = Date.now() - st.mtimeMs;
+    const raw = JSON.parse(fs.readFileSync(lockFile, "utf8")) as { pid?: unknown };
+    const pid = typeof raw?.pid === "number" ? raw.pid : undefined;
+    if (!pid || pid === process.pid) return null;
+    try {
+      process.kill(pid, 0);
+      return null; // alive
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ESRCH" && ageMs > 30_000) {
+        return { pid };
+      }
+      return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
 async function pollSwitchProgress(msg: MessageContext): Promise<void> {
   const started = Date.now();
   const MAX_MS = 25 * 60 * 1000;
   const INTERVAL_MS = 1500;
   let lastText = "";
-  let idleTicks = 0;
+  let noSnapTicks = 0;
+  let editFailures = 0;
+  let ticks = 0;
 
   while (Date.now() - started < MAX_MS) {
     await new Promise((r) => setTimeout(r, INTERVAL_MS));
+    ticks += 1;
     const snap = readProgressSnapshot(DEFAULT_SWITCH_HOME);
+
     if (!snap) {
-      idleTicks += 1;
-      if (idleTicks > 20) break;
+      noSnapTicks += 1;
+      if (noSnapTicks > 40) {
+        const dead = readDeadLockPid();
+        if (dead === "missing" || dead !== null) {
+          if (dead !== "missing") clearSwitchInProgress();
+          try {
+            await msg.edit({
+              text: "❌ 切换失败：切换控制器未能写入进度或已提前退出。\n\n当前 bot 未被停止，可重新发 .switch go 重试。",
+            });
+          } catch { /* ignore edit error */ }
+          break;
+        }
+      }
       continue;
     }
-    idleTicks = 0;
-    if (snap.text && snap.text !== lastText) {
-      lastText = snap.text;
-      try {
-        await msg.edit({ text: snap.text });
-      } catch (err) {
-        console.warn("[switch] progress edit failed:", err);
+    noSnapTicks = 0;
+
+    if (!snap.done && !snap.failed && ticks > 30) {
+      const dead = readDeadLockPid();
+      if (dead !== "missing" && dead !== null) {
+        clearSwitchInProgress();
+        try {
+          await msg.edit({
+            text: `❌ 切换失败：切换控制器进程（PID ${dead.pid}）已退出，进度中断。\n\n当前 bot 未被停止，可重新发 .switch go 重试。`,
+          });
+        } catch { /* ignore edit error */ }
         break;
       }
     }
-    if (snap.failed || snap.done) break;
+
+    let edited = true;
+    if (snap.text && snap.text !== lastText) {
+      try {
+        await msg.edit({ text: snap.text });
+        lastText = snap.text;
+        editFailures = 0;
+      } catch (err) {
+        edited = false;
+        editFailures += 1;
+        console.warn(`[switch] progress edit failed (${editFailures}/5):`, err);
+        if (editFailures >= 5) break;
+      }
+    }
+    // On failure keep retrying until the failed text actually landed (or 5 errors).
+    if (snap.failed) {
+      if (edited || editFailures >= 5) break;
+    } else if (snap.done) {
+      break;
+    }
   }
 }
 

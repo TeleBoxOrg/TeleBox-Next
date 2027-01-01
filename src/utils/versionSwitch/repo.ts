@@ -1,12 +1,11 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { spawnSync } from "child_process";
 import type { TeleBoxVersion } from "../versionSwitchCore";
+import { DEFAULT_SWITCH_HOME } from "../versionSwitchState";
 import {
   FLAT_DIR_NAMES,
   PEER_DIR_NAME,
-  hasUsableNodeModules,
   isRunnableRepo,
   isValidRepo,
   loadPathCache,
@@ -17,10 +16,7 @@ import {
 import { cloneEdition, ensureNpmInstall } from "./install";
 import { ensureNestedLayout } from "./layout";
 
-const TELEPROTO_PLUGIN_CLONE_URL =
-  "https://github.com/TeleBoxOrg/TeleBox-Plugins.git";
-const MTCUTE_PLUGIN_CLONE_URL =
-  "https://github.com/TeleBoxOrg/TeleBox-Next-Plugins.git";
+const PLUGIN_REPOS_DIR = path.join(DEFAULT_SWITCH_HOME, "plugin-repos");
 
 /**
  * Resolve absolute path to a TeleBox edition checkout under runtime home.
@@ -58,72 +54,66 @@ export function resolveRepoRoot(
 }
 
 /**
- * Clone (if needed) + npm install edition.
- * For flat layout: clones as sibling directory (e.g. /root/telebox-next).
- * For nested layout: clones under home/telebox-xx.
- * Safe to call from controller with progress; never from the live bot hot path.
+ * Ensure a runnable target edition checkout:
+ * 1. TELEBOX_<VER>_ROOT env override (validate, npm install only if not runnable)
+ * 2. layout.roots[version] / cached paths.json[version] if valid repo already exists
+ * 3. Only when no checkout exists anywhere, clone a new one (never deleting repos).
  */
 export function prepareEdition(version: TeleBoxVersion): string {
-  const home = resolveRuntimeHome();
-  const cache = loadPathCache();
-  const pending = cache.pendingNest;
+  const envKey =
+    version === "teleproto" ? "TELEBOX_TELEPROTO_ROOT" : "TELEBOX_MTCUTE_ROOT";
+  const fromEnv = process.env[envKey]?.trim();
+  if (fromEnv) {
+    const resolved = path.resolve(fromEnv);
+    if (!isValidRepo(resolved, version)) {
+      throw new Error(`${envKey}=${fromEnv} 不是有效的 ${version} 仓库`);
+    }
+    if (!isRunnableRepo(resolved, version)) {
+      ensureNpmInstall(resolved, path.basename(resolved));
+    }
+    savePathCache({ [version]: resolved });
+    return resolved;
+  }
 
-  // Determine layout to choose clone target
   const layout = ensureNestedLayout({ prepareMissing: false });
+  const home = layout.home;
+  const cache = loadPathCache();
+
+  // Reuse an already-existing checkout (layout roots or cached paths) first.
+  const existingCandidates = [layout.roots[version], cache[version]].filter(
+    (p): p is string => typeof p === "string" && p.length > 0,
+  );
+  const seen = new Set<string>();
+  for (const candidate of existingCandidates) {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    if (!isValidRepo(resolved, version)) continue;
+    if (!isRunnableRepo(resolved, version)) {
+      ensureNpmInstall(resolved, path.basename(resolved));
+    }
+    if (!isRunnableRepo(resolved, version)) {
+      throw new Error(`准备 ${version} 失败: ${resolved}`);
+    }
+    savePathCache({ [version]: resolved, runtimeHome: home });
+    return resolved;
+  }
+
+  // No checkout anywhere — clone into a fresh target location.
   const isFlat = layout.flat;
-
-  // For flat layout, dest is a sibling directory
-  const dest = isFlat
-    ? path.join(home, FLAT_DIR_NAMES[version][0])
-    : path.join(home, PEER_DIR_NAME[version]);
+  let dest: string;
+  if (isFlat) {
+    const other: TeleBoxVersion = version === "teleproto" ? "mtcute" : "teleproto";
+    const otherRoot = layout.roots[other];
+    const parent =
+      otherRoot && isValidRepo(otherRoot, other)
+        ? path.dirname(otherRoot)
+        : home;
+    dest = path.join(parent, FLAT_DIR_NAMES[version][0]);
+  } else {
+    dest = path.join(home, PEER_DIR_NAME[version]);
+  }
   const destLabel = isFlat ? FLAT_DIR_NAMES[version][0] : PEER_DIR_NAME[version];
-
-  const isPendingFlat =
-    !isFlat &&
-    pending?.version === version &&
-    path.resolve(pending.from) === path.resolve(home);
-
-  if (isPendingFlat) {
-    // Still flat at home until nest after pm2 stop (nested layout only)
-    if (isValidRepo(home, version)) {
-      ensureNpmInstall(home, PEER_DIR_NAME[version]);
-      savePathCache({ [version]: home, runtimeHome: home });
-      return home;
-    }
-  }
-
-  // For flat layout, check if the flat dest is already valid
-  if (isFlat && isRunnableRepo(dest, version)) {
-    savePathCache({ [version]: dest, runtimeHome: home });
-    return dest;
-  }
-
-  if (isRunnableRepo(dest, version)) {
-    savePathCache({ [version]: dest, runtimeHome: home });
-    return dest;
-  }
-
-  if (isValidRepo(dest, version)) {
-    ensureNpmInstall(dest, destLabel);
-    savePathCache({ [version]: dest, runtimeHome: home });
-    return dest;
-  }
-
-  // Incomplete / empty dir from a previous failed clone
-  if (fs.existsSync(dest)) {
-    const hasPkg = fs.existsSync(path.join(dest, "package.json"));
-    const hasGit = fs.existsSync(path.join(dest, ".git"));
-    if (!hasPkg) {
-      console.log(`[versionSwitch] 删除不完整目录 ${dest}`);
-      fs.rmSync(dest, { recursive: true, force: true });
-    } else if (hasGit && !hasUsableNodeModules(dest)) {
-      ensureNpmInstall(dest, destLabel);
-      if (isRunnableRepo(dest, version)) {
-        savePathCache({ [version]: dest, runtimeHome: home });
-        return dest;
-      }
-    }
-  }
 
   console.log(`[versionSwitch] 准备 ${destLabel} → ${dest}`);
   cloneEdition(version, dest);
@@ -149,7 +139,7 @@ function isPluginIndex(file: string): boolean {
   return Boolean(raw && typeof raw === "object" && !Array.isArray(raw));
 }
 
-export function resolvePluginIndexPath(version: TeleBoxVersion): string {
+export function resolvePluginIndexPath(version: TeleBoxVersion): string | null {
   const envKey =
     version === "teleproto"
       ? "TELEBOX_TELEPROTO_PLUGINS"
@@ -193,6 +183,7 @@ export function resolvePluginIndexPath(version: TeleBoxVersion): string {
         ];
 
   const candidates = [
+    ...names.map((n) => path.join(PLUGIN_REPOS_DIR, n, "plugins.json")),
     ...names.map((n) => path.join(home, n, "plugins.json")),
     ...names.map((n) => path.join(path.dirname(home), n, "plugins.json")),
   ];
@@ -203,28 +194,6 @@ export function resolvePluginIndexPath(version: TeleBoxVersion): string {
     }
   }
 
-  const defaultName =
-    version === "teleproto" ? "TeleBox-Plugins" : "TeleBox-Next-Plugins";
-  const cloneTarget = path.join(home, defaultName);
-  if (!fs.existsSync(cloneTarget)) {
-    console.log(`[versionSwitch] 克隆插件索引 → ${cloneTarget}`);
-    const url =
-      version === "teleproto"
-        ? TELEPROTO_PLUGIN_CLONE_URL
-        : MTCUTE_PLUGIN_CLONE_URL;
-    const clone = spawnSync(
-      "git",
-      ["clone", "--depth", "1", url, cloneTarget],
-      { stdio: "inherit", timeout: 300_000 },
-    );
-    if (clone.status !== 0) {
-      throw new Error(`自动下载插件索引失败: ${url}`);
-    }
-  }
-  const index = path.join(cloneTarget, "plugins.json");
-  if (!isPluginIndex(index)) {
-    throw new Error(`插件索引无效: ${index}`);
-  }
-  savePathCache({ [cacheKey]: index });
-  return index;
+  // No plugin index found — TPM manages plugins, never auto-clone here.
+  return null;
 }

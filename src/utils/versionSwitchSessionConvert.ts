@@ -28,8 +28,82 @@ import {
 import type { TeleBoxVersion } from "./versionSwitchState";
 import { resolveRepoRoots } from "./versionSwitchPaths";
 
-// Prefer env TELEBOX_TELEPROTO_ROOT / TELEBOX_MTCUTE_ROOT; else sibling dirs of cwd.
-const REPO_ROOTS: Record<TeleBoxVersion, string> = resolveRepoRoots();
+// Resolve lazily (pure ensureNestedLayout; never clones at module import time).
+function getRepoRoots(): Record<TeleBoxVersion, string> {
+  return resolveRepoRoots({ prepareMissing: false });
+}
+
+/**
+ * Consistent online SQLite snapshot of srcDbPath into destDbPath using SQLite
+ * backup API (node:sqlite backup) so an open writer's WAL pages are included
+ * atomically. Falls back to file copy only if node:sqlite/backup fails.
+ */
+export async function snapshotSqliteDb(
+  srcDbPath: string,
+  destDbPath: string,
+): Promise<void> {
+  if (!fs.existsSync(srcDbPath)) {
+    throw new Error(`SQLite source db not found: ${srcDbPath}`);
+  }
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try {
+      fs.rmSync(`${destDbPath}${suffix}`, { force: true });
+    } catch { /* ignore */ }
+  }
+  fs.mkdirSync(path.dirname(destDbPath), { recursive: true, mode: 0o700 });
+
+  try {
+    const { DatabaseSync, backup } = require("node:sqlite") as typeof import("node:sqlite");
+    // Prefer readOnly handle; fallback to read-write open (backup API only reads).
+    let lastErr: unknown = null;
+    for (const readOnly of [true, false]) {
+      let src: InstanceType<typeof DatabaseSync> | null = null;
+      try {
+        src = new DatabaseSync(srcDbPath, readOnly ? { readOnly: true } : {});
+        await backup(src, destDbPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        for (const suffix of ["", "-wal", "-shm"]) {
+          try { fs.rmSync(`${destDbPath}${suffix}`, { force: true }); } catch { /* ignore */ }
+        }
+      } finally {
+        try { src?.close(); } catch { /* ignore */ }
+      }
+    }
+    console.warn(
+      `[session-convert] node:sqlite backup failed (${lastErr instanceof Error ? lastErr.message : lastErr}), falling back to file copy`,
+    );
+  } catch (err) {
+    console.warn(
+      `[session-convert] node:sqlite unavailable (${err instanceof Error ? err.message : err}), falling back to file copy`,
+    );
+  }
+
+  fs.copyFileSync(srcDbPath, destDbPath);
+  for (const suffix of ["-wal", "-shm"]) {
+    const side = `${srcDbPath}${suffix}`;
+    if (fs.existsSync(side)) {
+      try {
+        fs.copyFileSync(side, `${destDbPath}${suffix}`);
+      } catch { /* ignore */ }
+    }
+  }
+}
+
+async function destroyClientBounded(client: TelegramClient, ms = 10_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      client.destroy().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function readJson(file: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
@@ -126,11 +200,7 @@ async function convertTeleprotoToMtcute(
     }
     return { userId };
   } finally {
-    try {
-      await client.destroy();
-    } catch {
-      /* ok */
-    }
+    await destroyClientBounded(client);
   }
 }
 
@@ -145,23 +215,12 @@ async function convertMtcuteToTeleproto(
     throw new Error(`mtcute session db not found: ${sessionDb}`);
   }
 
-  // Work on a copy so a running mtcute process (if any) is less likely to lock us out.
-  // SQLite may still be locked if PM2 holds the file — caller should stop source first
-  // when needed; for convert-before-stop we copy via fs.copyFile when possible.
+  // Snapshot via SQLite online backup API so a LIVE source writer's WAL is
+  // captured consistently (never torn multi-file copy), then open the temp copy.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "telebox-sess-"));
   const tmpDb = path.join(tmpDir, "session.db");
   try {
-    fs.copyFileSync(sessionDb, tmpDb);
-    for (const suffix of ["-wal", "-shm"]) {
-      const side = `${sessionDb}${suffix}`;
-      if (fs.existsSync(side)) {
-        try {
-          fs.copyFileSync(side, `${tmpDb}${suffix}`);
-        } catch {
-          /* ignore */
-        }
-      }
-    }
+    await snapshotSqliteDb(sessionDb, tmpDb);
 
     const client = new TelegramClient({
       apiId: api.apiId,
@@ -181,11 +240,7 @@ async function convertMtcuteToTeleproto(
       }
       return { session: gramjs, userId };
     } finally {
-      try {
-        await client.destroy();
-      } catch {
-        /* ok */
-      }
+      await destroyClientBounded(client);
     }
   } finally {
     try {
@@ -207,10 +262,11 @@ export async function convertSessionForSwitch(
 
   const sessionDir = path.join(home, "sessions");
   fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+  const repoRoots = getRepoRoots();
 
   if (source === "teleproto" && target === "mtcute") {
-    const gramjs = resolveTeleprotoStringSession(REPO_ROOTS.teleproto);
-    const api = readApiCredentials(REPO_ROOTS.teleproto);
+    const gramjs = resolveTeleprotoStringSession(repoRoots.teleproto);
+    const api = readApiCredentials(repoRoots.teleproto);
     const outDb = path.join(sessionDir, "mtcute.db");
     console.error(`[session-convert] teleproto StringSession → ${outDb}`);
     const { userId } = await convertTeleprotoToMtcute(gramjs, outDb, api);
@@ -219,8 +275,8 @@ export async function convertSessionForSwitch(
   }
 
   if (source === "mtcute" && target === "teleproto") {
-    const sessionDb = resolveMtcuteSessionDb(REPO_ROOTS.mtcute);
-    const api = readApiCredentials(REPO_ROOTS.mtcute);
+    const sessionDb = resolveMtcuteSessionDb(repoRoots.mtcute);
+    const api = readApiCredentials(repoRoots.mtcute);
     const outFile = path.join(sessionDir, "teleproto.session");
     console.error(`[session-convert] mtcute ${sessionDb} → ${outFile}`);
     const { session, userId } = await convertMtcuteToTeleproto(sessionDb, api);
@@ -264,8 +320,13 @@ async function main(): Promise<void> {
 }
 
 if (require.main === module) {
-  main().catch((err: Error) => {
-    console.error("[session-convert] Fatal:", err.message);
-    process.exit(1);
-  });
+  main()
+    .then(() => {
+      // Explicit exit so lingering SQLite/worker handles never stall controller.
+      process.exit(0);
+    })
+    .catch((err: Error) => {
+      console.error("[session-convert] Fatal:", err.message);
+      process.exit(1);
+    });
 }
