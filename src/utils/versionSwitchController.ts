@@ -336,27 +336,172 @@ function dropUserSpaceSystemPlugins(repoRoot: string): void {
   }
 }
 
+const ANSI_PATTERN = /\x1b\[[0-9;]*[A-Za-z]/g;
+const SESSION_NOISE_PATTERNS = [
+  /CommonJS bundles are deprecated/i,
+  /Learn more about switching to ESM/i,
+  /ExperimentalWarning/i,
+  /\(node:\d+\) Warning:/i,
+  /\(node:\d+\) ExperimentalWarning/i,
+];
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_PATTERN, "");
+}
+
+function toText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Buffer.isBuffer(value)) return value.toString("utf8");
+  if (value == null) return "";
+  return String(value);
+}
+
+function isSessionNoiseLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  return SESSION_NOISE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+function filterSessionLogLines(raw: unknown): string[] {
+  const text = stripAnsi(toText(raw));
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => !isSessionNoiseLine(line) && !/^\s*at\s+/.test(line));
+}
+
+function collapseWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function truncateTrait(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 1)}…`;
+}
+
+function compactPathTokens(text: string): string {
+  return text
+    .replace(/'[^']{40,}'/g, (m) => {
+      const inner = m.slice(1, -1);
+      return `'…/${inner.split("/").pop()}'`;
+    })
+    .replace(/\/(?:[\w.@+-]+\/){3,}[\w.@+-]+/g, (m) => `…/${m.split("/").pop()}`);
+}
+
+function buildShortCause(fullCause: string, max = 160): string {
+  const abiMatch = /NODE_MODULE_VERSION\s+(\d+)[\s\S]{0,160}?NODE_MODULE_VERSION\s+(\d+)/i.exec(
+    fullCause,
+  );
+  if (abiMatch) {
+    const pkg = /better_sqlite3\.node|better-sqlite3/i.test(fullCause)
+      ? "better-sqlite3"
+      : "原生模块";
+    return truncateTrait(
+      `${pkg} ABI 不匹配: 模块 NODE_MODULE_VERSION ${abiMatch[1]}, 当前 Node requires NODE_MODULE_VERSION ${abiMatch[2]}`,
+      max,
+    );
+  }
+  const compact = compactPathTokens(fullCause);
+  if (compact.length <= max) return compact;
+  const kw = /NODE_MODULE_VERSION|better_sqlite3|better-sqlite3|Error:|ENOENT|ABI/i.exec(compact);
+  if (kw && kw.index > 20) {
+    let start = kw.index - 60;
+    if (start > 0) {
+      const space = compact.lastIndexOf(" ", start);
+      if (space > 0) start = space + 1;
+    } else {
+      start = 0;
+    }
+    return truncateTrait(compact.slice(start), max);
+  }
+  return truncateTrait(compact, max);
+}
+
+export function formatSessionConvertError(
+  source: string,
+  target: string,
+  result: {
+    status: number | null;
+    signal: NodeJS.Signals | string | null;
+    error?: Error;
+    stdout?: unknown;
+    stderr?: unknown;
+  },
+): string {
+  const stderrLines = filterSessionLogLines(result.stderr);
+  const stdoutLines = filterSessionLogLines(result.stdout);
+
+  let fullCause = "";
+  const fatalIdx = stderrLines.findIndex((line) =>
+    line.includes("[session-convert] Fatal:"),
+  );
+  if (fatalIdx >= 0) {
+    const fatalLines = stderrLines
+      .slice(fatalIdx)
+      .map((line, idx) =>
+        idx === 0
+          ? line.slice(line.indexOf("[session-convert] Fatal:") + "[session-convert] Fatal:".length)
+          : line,
+      );
+    fullCause = collapseWhitespace(fatalLines.join(" "));
+  } else if (result.error?.message) {
+    fullCause = collapseWhitespace(stripAnsi(result.error.message));
+  } else if (result.signal) {
+    const sig = String(result.signal);
+    const hint =
+      sig === "SIGKILL" ? "（可能超过 120s 超时或被系统终止）" : "";
+    const tail = collapseWhitespace(stderrLines.slice(-6).join(" "));
+    fullCause = `signal ${sig}${hint}${tail ? `: ${tail}` : ""}`;
+  } else {
+    const stderrTail = stderrLines.slice(-4).join(" ");
+    const stdoutTail = stdoutLines.slice(-2).join(" ");
+    fullCause = collapseWhitespace(
+      stderrTail || stdoutTail || `status ${result.status}`,
+    );
+  }
+  if (!fullCause) fullCause = `status ${result.status}`;
+
+  const fullTruncated = truncateTrait(fullCause, 1200);
+  const shortCause = buildShortCause(fullCause);
+  const message =
+    `会话转换 ${source}→${target} 失败: ${shortCause}\n` +
+    `原因: ${fullTruncated}\n` +
+    `日志: ${DEFAULT_SWITCH_HOME}/controller.log`;
+  return truncateTrait(message, 1799);
+}
+
 function runSessionConvert(source: TeleBoxVersion, target: TeleBoxVersion): void {
   // Always run conversion under mtcute repo (has @mtcute/convert).
-  const script = path.join(roots().mtcute, "src", "utils", "versionSwitchSessionConvert.ts");
+  const r = roots();
+  const script = path.join(r.mtcute, "src", "utils", "versionSwitchSessionConvert.ts");
   console.log(`[controller] Converting session ${source} → ${target} via ${script}`);
-  const result = spawnTsxSync(roots().mtcute, script, {
-    cwd: roots().mtcute,
-    stdio: "inherit",
+  const result = spawnTsxSync(r.mtcute, script, {
+    cwd: r.mtcute,
+    stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
     timeout: 120_000,
+    killSignal: "SIGKILL",
     env: {
       ...process.env,
       SWITCH_SOURCE: source,
       SWITCH_TARGET: target,
       SWITCH_HOME: DEFAULT_SWITCH_HOME,
       TELEBOX_NON_INTERACTIVE: "1",
+      TELEBOX_TELEPROTO_ROOT: r.teleproto,
+      TELEBOX_MTCUTE_ROOT: r.mtcute,
     },
   });
-  if (result.status !== 0 || result.error) {
-    const errPart = result.error?.message ? `, error=${result.error.message}` : "";
-    throw new Error(
-      `Session convert ${source}→${target} failed (status=${result.status}, signal=${result.signal ?? "none"}${errPart})`,
-    );
+  const stdout = typeof result.stdout === "string" ? result.stdout : "";
+  const stderr = typeof result.stderr === "string" ? result.stderr : "";
+  if (stdout) {
+    try { process.stdout.write(stdout); } catch { /* ignore */ }
+  }
+  if (stderr) {
+    try { process.stderr.write(stderr); } catch { /* ignore */ }
+  }
+  if (result.status !== 0 || result.error || result.signal) {
+    throw new Error(formatSessionConvertError(source, target, result));
   }
 }
 
