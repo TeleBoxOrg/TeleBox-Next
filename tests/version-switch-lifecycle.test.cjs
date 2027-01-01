@@ -329,7 +329,14 @@ test('controller plugin plan tolerates null indexes and isTargetReady enforces m
             return mod.isTargetReady(marker, rest);
           })(),
         };
-        writeResult({ nullPlan, nonCloneRepoPlan, oneNullPlan, readyCases });
+        const restartCases = {
+          allFalseOnline: mod.shouldRestartSource({ sourceStopped: false, sourceStopAttempted: false, sourcePm2Online: true }),
+          offlineOnly: mod.shouldRestartSource({ sourceStopped: false, sourceStopAttempted: false, sourcePm2Online: false }),
+          stoppedOffline: mod.shouldRestartSource({ sourceStopped: true, sourceStopAttempted: true, sourcePm2Online: false }),
+          attemptedOnly: mod.shouldRestartSource({ sourceStopped: false, sourceStopAttempted: true, sourcePm2Online: true }),
+          stoppedOnly: mod.shouldRestartSource({ sourceStopped: true, sourceStopAttempted: false, sourcePm2Online: true }),
+        };
+        writeResult({ nullPlan, nonCloneRepoPlan, oneNullPlan, readyCases, restartCases });
       `,
     });
     assert.equal(out.status, 0, `child failed:\nstdout=${out.stdout}\nstderr=${out.stderr}`);
@@ -351,6 +358,13 @@ test('controller plugin plan tolerates null indexes and isTargetReady enforces m
       pm2Offline: false,
       nullMarker: false,
       defaultPidCheckAlive: true,
+    });
+    assert.deepEqual(out.json.restartCases, {
+      allFalseOnline: false,
+      offlineOnly: true,
+      stoppedOffline: true,
+      attemptedOnly: true,
+      stoppedOnly: true,
     });
   });
 });
@@ -583,17 +597,23 @@ test('SwitchProgressReporter refreshes updatedAt via 10s unref heartbeat and sto
         "'use strict';",
         `const { SwitchProgressReporter, progressFile } = require(${JSON.stringify(PROGRESS_TS)});`,
         'const fs = require("node:fs");',
+        'const path = require("node:path");',
         '(async () => {',
         '  const reporter = new SwitchProgressReporter("mtcute", "teleproto");',
         '  await reporter.init();',
         '  const f = progressFile();',
+        '  const lockPath = path.join(path.dirname(f), "in-progress.lock");',
+        '  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid }));',
+        '  const past = new Date(Date.now() - 20000);',
+        '  fs.utimesSync(lockPath, past, past);',
         '  const first = JSON.parse(fs.readFileSync(f, "utf8")).updatedAt;',
         '  await new Promise((r) => setTimeout(r, 10500));',
+        '  const lockMtime = fs.statSync(lockPath).mtimeMs;',
         '  const second = JSON.parse(fs.readFileSync(f, "utf8")).updatedAt;',
         '  await reporter.done("ok");',
         '  const afterDone = JSON.parse(fs.readFileSync(f, "utf8"));',
         '  await new Promise((r) => setTimeout(r, 200));',
-        '  fs.writeFileSync(process.env.OUT_JSON, JSON.stringify({ first, second, done: afterDone.done, afterDoneUpdatedAt: afterDone.updatedAt }));',
+        '  fs.writeFileSync(process.env.OUT_JSON, JSON.stringify({ first, second, lockAgeMs: Date.now() - lockMtime, done: afterDone.done, afterDoneUpdatedAt: afterDone.updatedAt }));',
         '  process.exit(0);',
         '})().catch((e) => { console.error(e); process.exit(1); });',
       ].join('\n'),
@@ -611,7 +631,36 @@ test('SwitchProgressReporter refreshes updatedAt via 10s unref heartbeat and sto
     assert.equal(r.status, 0, `heartbeat child failed: ${r.stderr}`);
     const data = JSON.parse(fs.readFileSync(outJson, 'utf8'));
     assert.ok(data.second - data.first >= 9_500, `heartbeat must refresh updatedAt within ~10s (delta=${data.second - data.first})`);
+    assert.ok(data.lockAgeMs < 5000, `heartbeat must touch lock mtime so long switches keep lock (lockAgeMs=${data.lockAgeMs})`);
     assert.equal(data.done, true);
+  });
+});
+
+test('SwitchProgressReporter.fail truncates 9000-char error so snapshot.text stays <3500 chars', () => {
+  withTempDir('tb-life-fail-len-', (tmp) => {
+    const out = runIsolated(tmp, {
+      code: `
+        (async () => {
+          const { SwitchProgressReporter, readProgressSnapshot, switchInProgressLock } = require(${JSON.stringify(PROGRESS_TS)});
+          const home = path.join(process.env.HOME, '.telebox-switch');
+          const reporter = new SwitchProgressReporter('mtcute', 'teleproto');
+          await reporter.init();
+          await reporter.set('convert', 'running');
+          const huge = 'E'.repeat(9000) + ' tail-marker';
+          await reporter.fail(huge);
+          const snap = readProgressSnapshot(home);
+          writeResult({ length: snap.text.length, text: snap.text, failed: snap.failed, done: snap.done, hasLock: fs.existsSync(switchInProgressLock(home)) });
+        })().catch((e) => { console.error(e); process.exit(1); });
+      `,
+    });
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(out.json.failed, true);
+    assert.equal(out.json.done, true);
+    assert.equal(out.json.hasLock, false, 'fail clears switch lock');
+    assert.ok(out.json.length < 3500, `snapshot.text length must be <3500, got ${out.json.length}`);
+    assert.ok(out.json.text.includes('❌ 切换失败') && out.json.text.includes('错误：'), 'failure header and reason footer preserved');
+    assert.ok(out.json.text.includes('…'), 'long reason is marked truncated');
+    assert.ok(!out.json.text.includes('tail-marker'), '9000-char tail dropped');
   });
 });
 

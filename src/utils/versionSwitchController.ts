@@ -131,6 +131,19 @@ export function isTargetReady(
   return alive(marker.pid);
 }
 
+/**
+ * Pure rollback decision: restart source if stop was attempted/completed or
+ * source PM2 is not currently online; leave a confirmed-online source alone
+ * when stop was never attempted.
+ */
+export function shouldRestartSource(opts: {
+  sourceStopped: boolean;
+  sourceStopAttempted: boolean;
+  sourcePm2Online: boolean;
+}): boolean {
+  return opts.sourceStopped || opts.sourceStopAttempted || !opts.sourcePm2Online;
+}
+
 export function buildFinalSwitchSummary(opts: {
   source: TeleBoxVersion;
   target: TeleBoxVersion;
@@ -336,11 +349,13 @@ function runSessionConvert(source: TeleBoxVersion, target: TeleBoxVersion): void
       SWITCH_SOURCE: source,
       SWITCH_TARGET: target,
       SWITCH_HOME: DEFAULT_SWITCH_HOME,
+      TELEBOX_NON_INTERACTIVE: "1",
     },
   });
-  if (result.status !== 0) {
+  if (result.status !== 0 || result.error) {
+    const errPart = result.error?.message ? `, error=${result.error.message}` : "";
     throw new Error(
-      `Session convert ${source}→${target} failed (status=${result.status}, signal=${result.signal ?? "none"})`,
+      `Session convert ${source}→${target} failed (status=${result.status}, signal=${result.signal ?? "none"}${errPart})`,
     );
   }
 }
@@ -514,6 +529,7 @@ async function main(): Promise<void> {
   const msgId = initialState.pendingNotification?.msgId;
 
   let sourceStopped = false;
+  let sourceStopAttempted = false;
   let targetStarted = false;
   let dataJournal: PluginDataJournal | null = null;
   let pluginJournal: InstalledPluginJournal | null = null;
@@ -711,6 +727,7 @@ async function main(): Promise<void> {
     // Never nest/flatten/move user directories.
     await progress.set("nest", "skip", initialLayout.flat ? "扁平布局" : "保持现有目录布局");
 
+    sourceStopAttempted = true;
     pm2("stop", PM2_NAMES[source]);
     sourceStopped = true;
     console.log(`[controller] Stopped ${source} (${PM2_NAMES[source]})`);
@@ -797,35 +814,48 @@ async function main(): Promise<void> {
       }
     }
 
-    if (targetStarted || sourceStopped) {
+    if (targetStarted) {
       try {
         pm2Stop(PM2_NAMES[target]);
       } catch (e) {
         console.error("[controller] Rollback stop target PM2 failed (non-fatal):", e);
       }
-      // Restore target's prior config.json bytes.
-      if (targetConfigPath) {
-        try {
-          if (targetConfigBackup !== null) {
-            fs.writeFileSync(targetConfigPath, targetConfigBackup);
-          } else if (!targetConfigExisted && fs.existsSync(targetConfigPath)) {
-            fs.rmSync(targetConfigPath, { force: true });
-          }
-        } catch (e) {
-          console.error("[controller] Restore target config.json failed:", e);
+    }
+
+    // Always restore target's prior config.json bytes (injection happens before
+    // source stop, so even pre-stop failures can leave target config modified).
+    if (targetConfigPath) {
+      try {
+        if (targetConfigBackup !== null) {
+          fs.writeFileSync(targetConfigPath, targetConfigBackup);
+        } else if (!targetConfigExisted && fs.existsSync(targetConfigPath)) {
+          fs.rmSync(targetConfigPath, { force: true });
         }
+      } catch (e) {
+        console.error("[controller] Restore target config.json failed:", e);
       }
     }
 
-    if (sourceStopped) {
+    const restartSource = shouldRestartSource({
+      sourceStopped,
+      sourceStopAttempted,
+      sourcePm2Online: isPm2Online(PM2_NAMES[source]),
+    });
+    if (restartSource) {
       try {
         pm2StartEdition(source, REPO_ROOTS[source], runPm2, getPm2Process);
-        console.log("[controller] ✅ Source restarted after rollback.");
+        if (isPm2Online(PM2_NAMES[source])) {
+          console.log("[controller] ✅ Source restarted after rollback.");
+        } else {
+          console.error(
+            `[controller] Source PM2 ${PM2_NAMES[source]} is NOT online after rollback restart — check PM2 logs!`,
+          );
+        }
       } catch (e) {
         console.error("[controller] Failed to restart source PM2:", e);
       }
     } else {
-      console.log("[controller] Source was never stopped — leaving live source running.");
+      console.log("[controller] Source is online and stop was not attempted — leaving live source running.");
     }
 
     try {
@@ -834,13 +864,17 @@ async function main(): Promise<void> {
       failState.pendingTransaction = null;
       failState.pendingLogin = null;
       failState.stagedSecrets = {};
-      if (typeof chatId === "number" && typeof msgId === "number") {
+      if (restartSource && typeof chatId === "number" && typeof msgId === "number") {
         failState.pendingNotification = {
           chatId,
           msgId,
           target: source,
           failureReason: msg,
         };
+      } else {
+        // Live source handles progress.fail via pollSwitchProgress; do not leave
+        // a pendingNotification that a future unrelated restart would replay.
+        failState.pendingNotification = null;
       }
       saveSwitchState(failState, DEFAULT_SWITCH_HOME);
     } catch (e) {

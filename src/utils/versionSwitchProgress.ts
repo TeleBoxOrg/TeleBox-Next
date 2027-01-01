@@ -248,6 +248,12 @@ export class SwitchProgressReporter {
     this.heartbeatTimer = setInterval(() => {
       if (this.finished) return;
       try {
+        const lock = switchInProgressLock();
+        if (fs.existsSync(lock)) {
+          fs.utimesSync(lock, new Date(), new Date());
+        }
+      } catch { /* best-effort lock touch */ }
+      try {
         const prev = readProgressSnapshot();
         if (prev && !prev.done && !prev.failed) {
           writeProgressSnapshot({ ...prev, updatedAt: Date.now() });
@@ -323,12 +329,18 @@ export class SwitchProgressReporter {
     this.finished = true;
     this.stopHeartbeat();
     clearSwitchInProgress();
+    // Keep snapshot.text well under Telegram's 4096-char edit limit: short step
+    // detail prefix and a single truncated footer copy (<=1800 chars).
+    const shortDetail =
+      message.length > 200 ? `${message.slice(0, 199)}…` : message;
+    const footerMsg =
+      message.length > 1800 ? `${message.slice(0, 1799)}…` : message;
     const running = this.steps.find((s) => s.status === "running");
     if (running) {
       running.status = "fail";
-      running.detail = message;
+      running.detail = shortDetail;
     }
-    this.flush(`错误：${message}`);
+    this.flush(`错误：${footerMsg}`);
   }
 
   async done(extra?: string): Promise<void> {
